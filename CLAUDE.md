@@ -1,3 +1,9 @@
+## Project
+
+- 规格与工单：`.scratch/stock-app-v1/spec.md`、`.scratch/stock-app-v1/issues/`
+- 外部接口事实：`docs/research/market-data-endpoints.md`
+- 开发命令：`npm run dev` / `build` / `test`；代码表 `npm run build:instruments`（详见 `README.md`）
+
 ## Agent skills
 
 ### Issue tracker

@@ -1,9 +1,10 @@
 # stock-app v1 规格
 
-状态：待确认
+状态：已确认（2026-12-14；M1 已完成）
 日期：2026-12-13
 领域语言：`../../GLOSSARY.md`
 决策：`../../docs/adr/0001-opening-position-snapshot-anchor.md`、`../../docs/adr/0002-local-source-of-truth-one-way-sheet-mirror.md`
+接口事实：`../../docs/research/market-data-endpoints.md`（行情编码/限流、代码表、腾讯文档 MCP；本文只保留选型与行为）
 
 ## 1. 目标与范围
 
@@ -203,6 +204,8 @@ feeMilli         = (commissionCent + stampDutyCent) * 10
 
 ### 7.1 源与优先级
 
+> 具体字段映射、实测编码/限流与坑见 `docs/research/market-data-endpoints.md` §2–§3；本节只保留源顺序与行为。
+
 | 顺序 | 源 | 请求 | 编码 | 可用环境 |
 |---|---|---|---|---|
 | S1 | 东方财富 | `https://push2.eastmoney.com/api/qt/ulist.np/get?...`；失败再试 `.../api/qt/ulist/get?...`（两者在不同 IP 上各有失败案例）。参数 `pn=1&pz=100&po=1&np=1&fltt=2&invt=2&fid=f3&secids=<...>&fields=f2,f3,f4,f12,f13,f14,f18,f124` | UTF-8 | 壳 + 桌面 |
@@ -307,6 +310,8 @@ feeMilli         = (commissionCent + stampDutyCent) * 10
 - token 只存本地，不进入导出文件。
 
 ### 10.3 腾讯文档智能表格镜像
+
+> 字段类型、`decimalPlaces` 语义、MCP 鉴权与建列 caveat 见 `docs/research/market-data-endpoints.md` §5。
 
 - 传输：腾讯文档官方 HTTP MCP `https://docs.qq.com/openapi/mcp`；壳内走 `http_request`，桌面禁用（CORS）。
 - 客户端：vendor pwa-plus 的 `web/mcp/mcp-client.mjs`（`McpSession`），固定版本并保留出处注释；transport 在壳内接到 `http_request`。

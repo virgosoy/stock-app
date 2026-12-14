@@ -7,6 +7,8 @@
 **M1 数据核心已完成**：交易 CRUD、费用/预设、持仓派生、期初持仓、静态代码表、行情/记录/设置 UI。
 
 - 规格：`.scratch/stock-app-v1/spec.md`
+- 工单：`.scratch/stock-app-v1/issues/`
+- 外部接口事实：`docs/research/market-data-endpoints.md`
 - 领域语言：`GLOSSARY.md`
 - 决策：`docs/adr/`
 - 后续项：`draft.md`
