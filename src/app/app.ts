@@ -1,6 +1,7 @@
 import type { AppStore } from "./store";
 import { clear, el } from "./ui/dom";
 import { bridgeLabel } from "./ui/bridge";
+import { quoteErrorBanner } from "./ui/banners";
 import { goBack, navigate, parseRoute, type Route } from "./router";
 import { renderPositions } from "./pages/positions";
 import { renderRecords } from "./pages/records";
@@ -96,6 +97,8 @@ export function renderApp(root: HTMLElement, store: AppStore): void {
     }
 
     clear(main);
+    const quoteBanner = quoteErrorBanner(store);
+    if (quoteBanner) main.append(quoteBanner);
     try {
       switch (route.name) {
         case "positions":

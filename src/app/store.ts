@@ -9,6 +9,8 @@ import type {
 } from "../domain/types";
 import { DEFAULT_POLLING } from "../domain/types";
 import { deriveAllPositions, isBackfilled, latestOpeningByInstrument, type PositionState } from "../domain/positions";
+import { mergeQuoteSnapshots, type QuoteSnapshot } from "../domain/quotes";
+import { fetchEastmoneyQuotes } from "../quotes/eastmoney";
 import { deleteTradeRecord, loadAppData, loadInstruments, saveFeePresets, saveOpening, savePolling, saveTrade } from "../storage/repos";
 import { openDb } from "../storage/db";
 import { deleteOpeningRecord, deleteWatchlist, saveWatchlist } from "../storage/repos";
@@ -29,6 +31,10 @@ export class AppStore {
   instrumentsSource = "";
   instrumentsGeneratedAt = "";
   instrumentsError = "";
+  quotes = new Map<string, QuoteSnapshot>();
+  quoteLoading = false;
+  quoteError = "";
+  quoteLastSuccessAt: number | null = null;
   private instrumentMap = new Map<string, Instrument>();
   private listeners = new Set<Listener>();
 
@@ -64,6 +70,42 @@ export class AppStore {
 
   getInstrument(id: string): Instrument | undefined {
     return this.instrumentMap.get(id);
+  }
+
+  getQuote(instrumentId: string): QuoteSnapshot | undefined {
+    return this.quotes.get(instrumentId);
+  }
+
+  async refreshQuotes(instrumentIds: string[]): Promise<void> {
+    if (this.quoteLoading) return;
+    const instruments: Instrument[] = [];
+    const seen = new Set<string>();
+    for (const id of instrumentIds) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const instrument = this.getInstrument(id);
+      if (instrument) instruments.push(instrument);
+    }
+    if (instruments.length === 0) return;
+
+    this.quoteLoading = true;
+    this.emit();
+    try {
+      const fresh = await fetchEastmoneyQuotes(instruments);
+      this.quotes = mergeQuoteSnapshots(
+        this.quotes,
+        instruments.map((instrument) => instrument.id),
+        fresh,
+      );
+      this.quoteError = "";
+      this.quoteLastSuccessAt = Date.now();
+    } catch (error) {
+      this.quoteError =
+        error instanceof Error ? error.message : "行情请求失败";
+    } finally {
+      this.quoteLoading = false;
+      this.emit();
+    }
   }
 
   instrumentName(id: string): string {

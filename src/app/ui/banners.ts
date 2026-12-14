@@ -1,5 +1,6 @@
 import type { AppStore } from "../store";
 import { el } from "./dom";
+import { formatTime } from "./time";
 
 export function instrumentsBanner(store: AppStore): HTMLElement | null {
   if (store.instrumentsError) {
@@ -17,4 +18,18 @@ export function instrumentsBanner(store: AppStore): HTMLElement | null {
     );
   }
   return null;
+}
+
+export function quoteErrorBanner(store: AppStore): HTMLElement | null {
+  if (!store.quoteError) return null;
+  const summary =
+    store.quoteLastSuccessAt !== null
+      ? `行情不可用，最后成功 ${formatTime(store.quoteLastSuccessAt)}`
+      : "行情不可用，尚未成功获取行情";
+  return el(
+    "div",
+    { class: "banner banner-error" },
+    summary,
+    el("span", { class: "banner-detail" }, `（${store.quoteError}）`),
+  );
 }

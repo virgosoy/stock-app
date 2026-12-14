@@ -3,6 +3,7 @@ import { el } from "../ui/dom";
 import { formatUnitCost, formatYuan2 } from "../../domain/money";
 import { navigate } from "../router";
 import { instrumentsBanner } from "../ui/banners";
+import { renderQuoteBar, renderQuoteLine } from "../ui/quote";
 
 function signedYuan(milli: number): string {
   const sign = milli > 0 ? "+" : milli < 0 ? "-" : "";
@@ -31,6 +32,12 @@ export function renderPositions(store: AppStore): HTMLElement {
     (sum, item) => sum + item.realizedMilli,
     0,
   );
+
+  const quoteIds = [
+    ...positions.map((position) => position.instrumentId),
+    ...store.data.watchlist.map((item) => item.instrumentId),
+  ];
+  page.append(renderQuoteBar(store, quoteIds));
 
   page.append(
     el(
@@ -101,6 +108,7 @@ export function renderPositions(store: AppStore): HTMLElement {
                 position.quantity,
               )}`,
             ),
+            renderQuoteLine(store, position.instrumentId),
           ),
           el(
             "div",
@@ -149,7 +157,7 @@ export function renderPositions(store: AppStore): HTMLElement {
               el("span", {}, instrument?.name ?? item.instrumentId),
               instrument ? el("span", { class: "muted" }, instrument.code) : null,
             ),
-            el("div", { class: "row-sub" }, "行情待接入"),
+            renderQuoteLine(store, item.instrumentId),
           ),
           el("span", { class: "row-end muted" }, "›"),
         ),
@@ -163,7 +171,7 @@ export function renderPositions(store: AppStore): HTMLElement {
     el(
       "p",
       { class: "muted small page-footnote" },
-      "M1 只显示成本与已实现盈亏；现价、浮动盈亏在 M2 行情接入后显示。",
+      "行情来自东方财富，点击「刷新」获取最新快照；行情失败不影响交易记录。",
     ),
   );
 

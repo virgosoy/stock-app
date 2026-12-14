@@ -20,6 +20,10 @@ export function formatDate(ms: number): string {
   return formatDateTime(ms).slice(0, 10);
 }
 
+export function formatTime(ms: number): string {
+  return formatDateTime(ms).slice(11, 19);
+}
+
 export function toDateTimeLocal(ms: number): string {
   return formatDateTime(ms).slice(0, 16).replace(" ", "T");
 }

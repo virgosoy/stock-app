@@ -4,6 +4,7 @@ import { formatUnitCost, formatYuan2 } from "../../domain/money";
 import { navigate } from "../router";
 import { renderTradeRow } from "../ui/trade-row";
 import { formatDateTime } from "../ui/time";
+import { renderQuoteBar, renderQuoteCard } from "../ui/quote";
 
 function kindLabel(kind: string): string {
   return kind === "stock" ? "股票" : kind === "etf" ? "ETF" : "指数";
@@ -72,6 +73,9 @@ export function renderInstrument(store: AppStore, instrumentId: string): HTMLEle
       ),
     ),
   );
+
+  page.append(renderQuoteBar(store, [instrument.id]));
+  page.append(renderQuoteCard(store, instrument.id));
 
   if (!tradeable) {
     page.append(
