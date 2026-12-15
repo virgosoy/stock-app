@@ -10,12 +10,16 @@ import type {
 import { DEFAULT_POLLING } from "../domain/types";
 import { deriveAllPositions, isBackfilled, latestOpeningByInstrument, type PositionState } from "../domain/positions";
 import { mergeQuoteSnapshots, type QuoteSnapshot } from "../domain/quotes";
+import { canManualRefresh, normalizePolling } from "../domain/polling";
+import type { PollingState, PollingStatus } from "../quotes/poller";
 import { fetchEastmoneyQuotes } from "../quotes/eastmoney";
 import { deleteTradeRecord, loadAppData, loadInstruments, saveFeePresets, saveOpening, savePolling, saveTrade } from "../storage/repos";
 import { openDb } from "../storage/db";
 import { deleteOpeningRecord, deleteWatchlist, saveWatchlist } from "../storage/repos";
 
-type Listener = () => void;
+type Listener = (scope: EmitScope) => void;
+
+export type EmitScope = "data" | "quotes";
 
 export function newId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -35,6 +39,10 @@ export class AppStore {
   quoteLoading = false;
   quoteError = "";
   quoteLastSuccessAt: number | null = null;
+  pollingStatus: PollingStatus = "paused";
+  quoteMayBeClosed = false;
+  private lastManualRefreshAt: number | null = null;
+  private quoteInFlight: Promise<boolean> | null = null;
   private instrumentMap = new Map<string, Instrument>();
   private listeners = new Set<Listener>();
 
@@ -60,8 +68,8 @@ export class AppStore {
     return () => this.listeners.delete(listener);
   }
 
-  private emit(): void {
-    for (const listener of this.listeners) listener();
+  private emit(scope: EmitScope = "data"): void {
+    for (const listener of this.listeners) listener(scope);
   }
 
   get isSeedInstruments(): boolean {
@@ -76,8 +84,45 @@ export class AppStore {
     return this.quotes.get(instrumentId);
   }
 
-  async refreshQuotes(instrumentIds: string[]): Promise<void> {
-    if (this.quoteLoading) return;
+  quoteInstrumentIds(): string[] {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const add = (id: string): void => {
+      if (seen.has(id)) return;
+      if (!this.getInstrument(id)) return;
+      seen.add(id);
+      ids.push(id);
+    };
+    for (const position of this.getPositions()) add(position.instrumentId);
+    for (const item of this.data.watchlist) add(item.instrumentId);
+    return ids;
+  }
+
+  latestQuoteAt(ids: string[]): number | null {
+    let latest: number | null = null;
+    for (const id of ids) {
+      const quoteAt = this.quotes.get(id)?.quoteAt;
+      if (quoteAt !== null && quoteAt !== undefined) {
+        if (latest === null || quoteAt > latest) latest = quoteAt;
+      }
+    }
+    return latest;
+  }
+
+  setPollingState(state: PollingState): void {
+    if (
+      this.pollingStatus === state.status &&
+      this.quoteMayBeClosed === state.maybeClosed
+    ) {
+      return;
+    }
+    this.pollingStatus = state.status;
+    this.quoteMayBeClosed = state.maybeClosed;
+    this.emit("quotes");
+  }
+
+  refreshQuotes(instrumentIds: string[]): Promise<boolean> {
+    if (this.quoteInFlight) return Promise.resolve(false);
     const instruments: Instrument[] = [];
     const seen = new Set<string>();
     for (const id of instrumentIds) {
@@ -86,10 +131,17 @@ export class AppStore {
       const instrument = this.getInstrument(id);
       if (instrument) instruments.push(instrument);
     }
-    if (instruments.length === 0) return;
+    if (instruments.length === 0) return Promise.resolve(false);
+    const run = this.fetchQuotes(instruments);
+    this.quoteInFlight = run;
+    return run.finally(() => {
+      if (this.quoteInFlight === run) this.quoteInFlight = null;
+    });
+  }
 
+  private async fetchQuotes(instruments: Instrument[]): Promise<boolean> {
     this.quoteLoading = true;
-    this.emit();
+    this.emit("quotes");
     try {
       const fresh = await fetchEastmoneyQuotes(instruments);
       this.quotes = mergeQuoteSnapshots(
@@ -99,13 +151,23 @@ export class AppStore {
       );
       this.quoteError = "";
       this.quoteLastSuccessAt = Date.now();
+      return true;
     } catch (error) {
       this.quoteError =
         error instanceof Error ? error.message : "行情请求失败";
+      return false;
     } finally {
       this.quoteLoading = false;
-      this.emit();
+      this.emit("quotes");
     }
+  }
+
+  async manualRefreshQuotes(instrumentIds: string[]): Promise<void> {
+    const now = Date.now();
+    if (!canManualRefresh(this.lastManualRefreshAt, now)) return;
+    this.lastManualRefreshAt = now;
+    if (this.quoteInFlight) await this.quoteInFlight;
+    await this.refreshQuotes(instrumentIds);
   }
 
   instrumentName(id: string): string {
@@ -233,8 +295,9 @@ export class AppStore {
   }
 
   async savePolling(polling: PollingSettings): Promise<void> {
-    this.data.polling = polling;
-    await savePolling(this.db, polling);
+    const normalized = normalizePolling(polling);
+    this.data.polling = normalized;
+    await savePolling(this.db, normalized);
     this.emit();
   }
 

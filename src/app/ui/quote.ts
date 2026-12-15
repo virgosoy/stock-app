@@ -1,11 +1,13 @@
 import type { AppStore } from "../store";
-import type { QuoteSource } from "../../domain/quotes";
+import type { QuoteSnapshot, QuoteSource } from "../../domain/quotes";
+import type { PollingStatus } from "../../quotes/poller";
 import {
   formatQuoteChange,
   formatQuoteChangePercent,
   formatQuotePrice,
   quoteChangeTone,
 } from "../../domain/quotes";
+import { isQuoteSnapshotStale, normalizePolling } from "../../domain/polling";
 import { el } from "./dom";
 import { formatDateTime, formatTime } from "./time";
 
@@ -42,16 +44,15 @@ function sourceLabel(store: AppStore, instrumentIds: string[]): string {
   return "—";
 }
 
-function latestQuoteAt(store: AppStore, instrumentIds: string[]): number | null {
-  let latest: number | null = null;
-  for (const id of instrumentIds) {
-    const quoteAt = store.getQuote(id)?.quoteAt;
-    if (quoteAt && (latest === null || quoteAt > latest)) latest = quoteAt;
-  }
-  return latest;
+function isStaleQuote(
+  store: AppStore,
+  quote: QuoteSnapshot | undefined,
+): boolean {
+  const { intervalMs } = normalizePolling(store.data.polling);
+  return isQuoteSnapshotStale(quote, Date.now(), intervalMs);
 }
 
-function staleBadge(stale: boolean | undefined): HTMLElement | null {
+function staleBadge(stale: boolean): HTMLElement | null {
   if (!stale) return null;
   return el(
     "span",
@@ -61,19 +62,41 @@ function staleBadge(stale: boolean | undefined): HTMLElement | null {
   );
 }
 
+const STATUS_LABELS: Record<PollingStatus, string> = {
+  checking: "等待行情",
+  trading: "开市中",
+  "maybe-closed": "可能休市",
+  closed: "休市",
+  paused: "轮询暂停",
+};
+
+function marketStatusBadge(store: AppStore): HTMLElement {
+  const status = store.pollingStatus;
+  let label = STATUS_LABELS[status];
+  if (status === "paused" && !store.data.polling.enabled) {
+    label = "轮询关闭";
+  }
+  return el(
+    "span",
+    { class: `market-status market-${status}` },
+    el("span", { class: "market-dot" }),
+    label,
+  );
+}
+
 export function renderQuoteBar(
   store: AppStore,
   instrumentIds: string[],
 ): HTMLElement {
   const ids = [...new Set(instrumentIds)];
-  const quoteAt = latestQuoteAt(store, ids);
+  const quoteAt = store.latestQuoteAt(ids);
   const button = el(
     "button",
     {
       class: "btn btn-small",
       type: "button",
       disabled: store.quoteLoading,
-      onclick: () => void store.refreshQuotes(ids),
+      onclick: () => void store.manualRefreshQuotes(ids),
     },
     store.quoteLoading ? "刷新中…" : "刷新",
   );
@@ -83,6 +106,7 @@ export function renderQuoteBar(
     el(
       "div",
       { class: "quote-meta" },
+      marketStatusBadge(store),
       el("span", { class: "badge" }, `源 ${sourceLabel(store, ids)}`),
       el(
         "span",
@@ -107,7 +131,7 @@ export function renderQuoteLine(
     el("span", { class: `quote-price ${view.tone}` }, view.price),
     el("span", { class: `quote-change ${view.tone}` }, view.change),
     el("span", { class: `quote-change ${view.tone}` }, view.percent),
-    staleBadge(quote?.stale),
+    staleBadge(isStaleQuote(store, quote)),
   );
 }
 
@@ -132,7 +156,7 @@ export function renderQuoteCard(
         " ",
         el("span", { class: view.tone }, view.percent),
       ),
-      staleBadge(quote?.stale),
+      staleBadge(isStaleQuote(store, quote)),
     ),
     el(
       "div",

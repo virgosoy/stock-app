@@ -684,6 +684,40 @@ button.row:active {
   background: #f2b01e;
 }
 
+.market-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.market-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.market-trading {
+  color: var(--down);
+}
+
+.market-trading .market-dot {
+  background: var(--down);
+}
+
+.market-maybe-closed,
+.market-closed {
+  color: var(--warn);
+}
+
+.market-maybe-closed .market-dot {
+  background: #f2b01e;
+}
+
 .empty {
   padding: 30px 16px;
   border: 1px dashed var(--line);

@@ -171,7 +171,7 @@ export function renderPositions(store: AppStore): HTMLElement {
     el(
       "p",
       { class: "muted small page-footnote" },
-      "行情来自东方财富，点击「刷新」获取最新快照；行情失败不影响交易记录。",
+      "行情来自东方财富，开市时段自动刷新；行情失败不影响交易记录。",
     ),
   );
 

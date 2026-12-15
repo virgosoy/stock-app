@@ -9,6 +9,7 @@ import { renderSettings } from "./pages/settings";
 import { renderInstrument } from "./pages/instrument";
 import { renderTradeForm } from "./pages/trade-form";
 import { renderOpeningForm } from "./pages/opening-form";
+import { isQuoteSnapshotStale, normalizePolling } from "../domain/polling";
 
 const TABS = [
   { hash: "#/positions", label: "持仓", name: "positions" },
@@ -81,8 +82,24 @@ export function renderApp(root: HTMLElement, store: AppStore): void {
   root.append(header, main, tabbar);
 
   let lastHash = "";
+  let lastStaleSignature = "";
+
+  function staleSignature(): string {
+    const now = Date.now();
+    const { intervalMs } = normalizePolling(store.data.polling);
+    return [...store.quotes.values()]
+      .map(
+        (quote) =>
+          `${quote.instrumentId}:${
+            isQuoteSnapshotStale(quote, now, intervalMs) ? 1 : 0
+          }`,
+      )
+      .sort()
+      .join("|");
+  }
 
   function render(): void {
+    lastStaleSignature = staleSignature();
     const route = parseRoute(location.hash);
     const hash = location.hash || "#/positions";
     if (hash !== lastHash) {
@@ -132,11 +149,24 @@ export function renderApp(root: HTMLElement, store: AppStore): void {
     }
   }
 
-  store.subscribe(() => {
+  store.subscribe((scope) => {
     const route = parseRoute(location.hash);
     if (route.name === "trade" || route.name === "opening") return;
+    if (route.name === "settings" && scope === "quotes") return;
     render();
   });
   window.addEventListener("hashchange", render);
+  window.setInterval(() => {
+    const route = parseRoute(location.hash);
+    if (
+      route.name === "trade" ||
+      route.name === "opening" ||
+      route.name === "settings"
+    ) {
+      return;
+    }
+    const next = staleSignature();
+    if (next !== lastStaleSignature) render();
+  }, 1000);
   render();
 }

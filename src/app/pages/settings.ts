@@ -14,6 +14,11 @@ import { newId } from "../store";
 import { bridgeLabel } from "../ui/bridge";
 import { instrumentsBanner } from "../ui/banners";
 import { formatDateTime } from "../ui/time";
+import {
+  POLLING_MAX_MS,
+  POLLING_MIN_MS,
+  normalizePolling,
+} from "../../domain/polling";
 
 function sectionCard(title: string, ...children: Array<Node | string | null>): HTMLElement {
   return el(
@@ -257,30 +262,61 @@ function renderOpenings(store: AppStore): HTMLElement {
 
 function renderPolling(store: AppStore): HTMLElement {
   const card = el("div", { class: "card" });
-  const select = el("select", { class: "input select" }) as HTMLSelectElement;
-  select.append(
-    el("option", { value: "off" }, "关闭自动刷新"),
-    el("option", { value: "3000" }, "3 秒"),
-    el("option", { value: "5000" }, "5 秒"),
-    el("option", { value: "10000" }, "10 秒"),
-    el("option", { value: "30000" }, "30 秒"),
-  );
-  select.value = store.data.polling.enabled
-    ? String(store.data.polling.intervalMs)
-    : "off";
-  select.addEventListener("change", () => {
-    if (select.value === "off") {
-      void store.savePolling({ enabled: false, intervalMs: 5000 });
-    } else {
-      void store.savePolling({
-        enabled: true,
-        intervalMs: Number(select.value),
-      });
-    }
+  const current = normalizePolling(store.data.polling);
+  const minSeconds = POLLING_MIN_MS / 1000;
+  const maxSeconds = POLLING_MAX_MS / 1000;
+
+  const enabledInput = el("input", {
+    type: "checkbox",
+    checked: current.enabled,
+  }) as HTMLInputElement;
+  const secondsInput = el("input", {
+    class: "input",
+    type: "number",
+    inputmode: "numeric",
+    min: String(minSeconds),
+    max: String(maxSeconds),
+    step: "1",
+    value: String(current.intervalMs / 1000),
+    disabled: !current.enabled,
+  }) as HTMLInputElement;
+  const error = el("div", { class: "form-error hidden" });
+
+  enabledInput.addEventListener("change", () => {
+    void store.savePolling({
+      enabled: enabledInput.checked,
+      intervalMs: current.intervalMs,
+    });
   });
+
+  secondsInput.addEventListener("change", () => {
+    const seconds = Number(secondsInput.value);
+    if (
+      !Number.isFinite(seconds) ||
+      !Number.isInteger(seconds) ||
+      seconds < minSeconds ||
+      seconds > maxSeconds
+    ) {
+      error.textContent = `间隔需为 ${minSeconds}–${maxSeconds} 秒的整数`;
+      error.classList.remove("hidden");
+      secondsInput.value = String(current.intervalMs / 1000);
+      return;
+    }
+    void store.savePolling({
+      enabled: current.enabled,
+      intervalMs: seconds * 1000,
+    });
+  });
+
   card.append(
     el("h2", { class: "section-title" }, "行情刷新"),
-    labeled("轮询间隔", select, "M2 行情接入后生效；页面不可见或休市时自动暂停。"),
+    labeled(
+      "自动刷新",
+      enabledInput,
+      "仅在开市时段且页面可见时自动轮询；页面不可见或休市时暂停，恢复可见时立即刷新一次。修改后立即生效。",
+    ),
+    labeled(`轮询间隔（${minSeconds}–${maxSeconds} 秒）`, secondsInput),
+    error,
   );
   return card;
 }
