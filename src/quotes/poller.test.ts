@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import type { PollingSettings } from "../domain/types";
 import {
   QuotePoller,
+  backoffIntervalMs,
   type PollingEnv,
   type PollingState,
 } from "./poller";
@@ -257,5 +258,55 @@ describe("QuotePoller", () => {
     h.poller.stop();
     await advance(60_000);
     expect(h.refresh).not.toHaveBeenCalled();
+  });
+
+  it("backs off by 1.5x on failures up to 30s and restores the configured interval on success", async () => {
+    const h = createHarness({ now: MONDAY_OPEN });
+    h.refreshResult = false;
+    h.poller.start();
+
+    await advance(5000);
+    expect(h.refresh).toHaveBeenCalledTimes(1);
+    await advance(7499);
+    expect(h.refresh).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(h.refresh).toHaveBeenCalledTimes(2);
+
+    await advance(11_250);
+    expect(h.refresh).toHaveBeenCalledTimes(3);
+
+    await advance(16_875);
+    expect(h.refresh).toHaveBeenCalledTimes(4);
+
+    await advance(25_313);
+    expect(h.refresh).toHaveBeenCalledTimes(5);
+
+    await advance(30_000);
+    expect(h.refresh).toHaveBeenCalledTimes(6);
+    await advance(30_000);
+    expect(h.refresh).toHaveBeenCalledTimes(7);
+
+    h.refreshResult = true;
+    await advance(30_000);
+    expect(h.refresh).toHaveBeenCalledTimes(8);
+    await advance(5_000);
+    expect(h.refresh).toHaveBeenCalledTimes(9);
+    await advance(4_999);
+    expect(h.refresh).toHaveBeenCalledTimes(9);
+    await advance(1);
+    expect(h.refresh).toHaveBeenCalledTimes(10);
+  });
+});
+
+describe("backoffIntervalMs", () => {
+  it("grows by 1.5x per failure, caps at 30s, and never shortens the base interval", () => {
+    expect(backoffIntervalMs(5000, 0)).toBe(5000);
+    expect(backoffIntervalMs(5000, 1)).toBe(7500);
+    expect(backoffIntervalMs(5000, 2)).toBe(11250);
+    expect(backoffIntervalMs(5000, 3)).toBe(16875);
+    expect(backoffIntervalMs(5000, 4)).toBe(25313);
+    expect(backoffIntervalMs(5000, 5)).toBe(30000);
+    expect(backoffIntervalMs(5000, 20)).toBe(30000);
+    expect(backoffIntervalMs(60000, 1)).toBe(60000);
   });
 });

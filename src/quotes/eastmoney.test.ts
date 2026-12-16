@@ -6,6 +6,7 @@ import type { Instrument } from "../domain/types";
 import {
   buildEastmoneyUrl,
   fetchEastmoneyQuotes,
+  fetchEastmoneyQuotesViaTransport,
   parseEastmoneyQuotes,
 } from "./eastmoney";
 
@@ -164,5 +165,43 @@ describe("fetchEastmoneyQuotes", () => {
         timeoutMs: 10,
       }),
     ).rejects.toThrow(/超时/);
+  });
+});
+
+describe("fetchEastmoneyQuotesViaTransport", () => {
+  it("requests UTF-8 JSON through the transport and falls back to the alternate path", async () => {
+    const calls: Array<{ url: string; encoding: string }> = [];
+    let attempt = 0;
+    const transport = {
+      getText: async (
+        request: { url: string },
+        encoding: "utf-8" | "gbk" | "gb18030",
+      ) => {
+        calls.push({ url: request.url, encoding });
+        attempt += 1;
+        if (attempt === 1) throw new Error("HTTP 500");
+        return { status: 200, body: JSON.stringify(normalFixture) };
+      },
+    };
+    const quotes = await fetchEastmoneyQuotesViaTransport(
+      instruments,
+      transport,
+    );
+    expect(calls).toHaveLength(2);
+    expect(calls[0].url).toContain("ulist.np/get");
+    expect(calls[1].url).toContain("/api/qt/ulist/get");
+    expect(calls.every((call) => call.encoding === "utf-8")).toBe(true);
+    expect(quotes.get("sh600519")!.lastMilli).toBe(1_542_000);
+  });
+
+  it("throws a source-labelled error when both paths fail", async () => {
+    const transport = {
+      getText: async () => {
+        throw new Error("network down");
+      },
+    };
+    await expect(
+      fetchEastmoneyQuotesViaTransport(instruments, transport),
+    ).rejects.toThrow(/东方财富行情请求失败：network down/);
   });
 });

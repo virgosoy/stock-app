@@ -1,7 +1,8 @@
 import type { AppStore } from "../store";
-import type { QuoteSnapshot, QuoteSource } from "../../domain/quotes";
+import type { QuoteSnapshot } from "../../domain/quotes";
 import type { PollingStatus } from "../../quotes/poller";
 import {
+  QUOTE_SOURCE_LABELS,
   formatQuoteChange,
   formatQuoteChangePercent,
   formatQuotePrice,
@@ -10,12 +11,6 @@ import {
 import { isQuoteSnapshotStale, normalizePolling } from "../../domain/polling";
 import { el } from "./dom";
 import { formatDateTime, formatTime } from "./time";
-
-const SOURCE_LABELS: Record<QuoteSource, string> = {
-  eastmoney: "东方财富",
-  tencent: "腾讯",
-  sina: "新浪",
-};
 
 interface QuoteView {
   price: string;
@@ -37,9 +32,12 @@ function quoteView(store: AppStore, instrumentId: string): QuoteView {
 }
 
 function sourceLabel(store: AppStore, instrumentIds: string[]): string {
+  if (store.quoteActiveSource) {
+    return QUOTE_SOURCE_LABELS[store.quoteActiveSource] ?? store.quoteActiveSource;
+  }
   for (const id of instrumentIds) {
     const quote = store.getQuote(id);
-    if (quote) return SOURCE_LABELS[quote.source] ?? quote.source;
+    if (quote) return QUOTE_SOURCE_LABELS[quote.source] ?? quote.source;
   }
   return "—";
 }
@@ -100,6 +98,16 @@ export function renderQuoteBar(
     },
     store.quoteLoading ? "刷新中…" : "刷新",
   );
+  const charsetNote = store.legacyCharsetUnsupported
+    ? el(
+        "span",
+        {
+          class: "badge badge-warn",
+          title: "当前环境不支持 GBK/GB18030 解码，已自动只使用东方财富源",
+        },
+        "不支持 GBK/GB18030，仅用东财",
+      )
+    : null;
   return el(
     "div",
     { class: "quote-bar" },
@@ -108,6 +116,7 @@ export function renderQuoteBar(
       { class: "quote-meta" },
       marketStatusBadge(store),
       el("span", { class: "badge" }, `源 ${sourceLabel(store, ids)}`),
+      charsetNote,
       el(
         "span",
         { class: "muted small" },
@@ -141,7 +150,9 @@ export function renderQuoteCard(
 ): HTMLElement {
   const quote = store.getQuote(instrumentId);
   const view = quoteView(store, instrumentId);
-  const source = quote ? SOURCE_LABELS[quote.source] ?? quote.source : "—";
+  const source = quote
+    ? QUOTE_SOURCE_LABELS[quote.source] ?? quote.source
+    : "—";
   return el(
     "div",
     { class: "card quote-card" },

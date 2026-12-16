@@ -2,6 +2,12 @@ import { formatMilli, formatPrice, roundDiv } from "./money";
 
 export type QuoteSource = "eastmoney" | "tencent" | "sina";
 
+export const QUOTE_SOURCE_LABELS: Record<QuoteSource, string> = {
+  eastmoney: "东方财富",
+  tencent: "腾讯",
+  sina: "新浪",
+};
+
 export interface QuoteSnapshot {
   instrumentId: string;
   lastMilli: number | null;

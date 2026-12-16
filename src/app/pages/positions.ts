@@ -171,7 +171,9 @@ export function renderPositions(store: AppStore): HTMLElement {
     el(
       "p",
       { class: "muted small page-footnote" },
-      "行情来自东方财富，开市时段自动刷新；行情失败不影响交易记录。",
+      store.legacyCharsetUnsupported
+        ? "当前环境不支持 GBK/GB18030 解码，行情仅使用东方财富源；行情失败不影响交易记录。"
+        : "行情优先东方财富，失败自动切换腾讯、新浪；开市时段自动刷新，行情失败不影响交易记录。",
     ),
   );
 

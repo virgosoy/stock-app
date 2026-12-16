@@ -8,6 +8,23 @@ import {
   type MarketActivityState,
 } from "../domain/polling";
 
+export const FAILURE_BACKOFF_FACTOR = 1.5;
+export const MAX_BACKOFF_INTERVAL_MS = 30_000;
+
+export function backoffIntervalMs(
+  baseIntervalMs: number,
+  consecutiveFailures: number,
+): number {
+  if (consecutiveFailures <= 0) return baseIntervalMs;
+  const grown =
+    baseIntervalMs * Math.pow(FAILURE_BACKOFF_FACTOR, consecutiveFailures);
+  // Cap the backed-off interval at 30s without shortening a user-chosen
+  // interval that is already longer than the cap.
+  return Math.round(
+    Math.max(baseIntervalMs, Math.min(MAX_BACKOFF_INTERVAL_MS, grown)),
+  );
+}
+
 export type PollingStatus =
   | "checking"
   | "trading"
@@ -47,6 +64,7 @@ export class QuotePoller {
   private activity: MarketActivityState = createMarketActivityState();
   private lastSignature = "";
   private lastState: PollingState | null = null;
+  private consecutiveFailures = 0;
 
   constructor(private readonly options: QuotePollerOptions) {}
 
@@ -61,6 +79,7 @@ export class QuotePoller {
     this.pendingImmediate = null;
     this.clearTimer();
     this.activity = createMarketActivityState();
+    this.consecutiveFailures = 0;
   }
 
   onVisibilityChange(): void {
@@ -133,10 +152,14 @@ export class QuotePoller {
       return;
     }
     this.publish();
+    const delay = backoffIntervalMs(
+      settings.intervalMs,
+      this.consecutiveFailures,
+    );
     this.timer = env.setTimeout(() => {
       this.timer = null;
       void this.pollOnce();
-    }, settings.intervalMs);
+    }, delay);
   }
 
   private async pollOnce(options: { ignoreSession?: boolean } = {}): Promise<void> {
@@ -172,6 +195,7 @@ export class QuotePoller {
       this.inFlight = false;
     }
     if (!this.started) return;
+    this.consecutiveFailures = success ? 0 : this.consecutiveFailures + 1;
 
     const after = env.now();
     if (success && env.isVisible() && isMarketOpen(after)) {

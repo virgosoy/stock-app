@@ -9,10 +9,10 @@ import type {
 } from "../domain/types";
 import { DEFAULT_POLLING } from "../domain/types";
 import { deriveAllPositions, isBackfilled, latestOpeningByInstrument, type PositionState } from "../domain/positions";
-import { mergeQuoteSnapshots, type QuoteSnapshot } from "../domain/quotes";
+import { mergeQuoteSnapshots, type QuoteSnapshot, type QuoteSource } from "../domain/quotes";
 import { canManualRefresh, normalizePolling } from "../domain/polling";
 import type { PollingState, PollingStatus } from "../quotes/poller";
-import { fetchEastmoneyQuotes } from "../quotes/eastmoney";
+import { createDefaultQuoteService, type QuoteService } from "../quotes/service";
 import { deleteTradeRecord, loadAppData, loadInstruments, saveFeePresets, saveOpening, savePolling, saveTrade } from "../storage/repos";
 import { openDb } from "../storage/db";
 import { deleteOpeningRecord, deleteWatchlist, saveWatchlist } from "../storage/repos";
@@ -39,16 +39,22 @@ export class AppStore {
   quoteLoading = false;
   quoteError = "";
   quoteLastSuccessAt: number | null = null;
+  quoteActiveSource: QuoteSource | null = null;
+  legacyCharsetUnsupported = false;
   pollingStatus: PollingStatus = "paused";
   quoteMayBeClosed = false;
   private lastManualRefreshAt: number | null = null;
   private quoteInFlight: Promise<boolean> | null = null;
+  private quoteService: QuoteService | null = null;
   private instrumentMap = new Map<string, Instrument>();
   private listeners = new Set<Listener>();
 
   async init(): Promise<void> {
     this.db = await openDb();
     this.data = await loadAppData(this.db);
+    this.quoteService = createDefaultQuoteService();
+    this.legacyCharsetUnsupported =
+      this.quoteService.legacyCharsetUnsupported;
     try {
       const payload = await loadInstruments();
       this.instruments = payload.instruments;
@@ -143,15 +149,22 @@ export class AppStore {
     this.quoteLoading = true;
     this.emit("quotes");
     try {
-      const fresh = await fetchEastmoneyQuotes(instruments);
-      this.quotes = mergeQuoteSnapshots(
-        this.quotes,
-        instruments.map((instrument) => instrument.id),
-        fresh,
-      );
-      this.quoteError = "";
-      this.quoteLastSuccessAt = Date.now();
-      return true;
+      const service =
+        this.quoteService ?? (this.quoteService = createDefaultQuoteService());
+      const result = await service.refresh(instruments);
+      const ids = instruments.map((instrument) => instrument.id);
+      this.legacyCharsetUnsupported = service.legacyCharsetUnsupported;
+      this.quoteActiveSource = service.activeSource;
+      if (result.ok) {
+        this.quotes = mergeQuoteSnapshots(this.quotes, ids, result.quotes);
+        this.quoteError = "";
+        this.quoteLastSuccessAt = Date.now();
+        return true;
+      }
+      // All sources failed: keep cached snapshots and mark them stale.
+      this.quotes = mergeQuoteSnapshots(this.quotes, ids, new Map());
+      this.quoteError = result.error || "行情请求失败";
+      return false;
     } catch (error) {
       this.quoteError =
         error instanceof Error ? error.message : "行情请求失败";

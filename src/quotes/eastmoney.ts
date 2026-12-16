@@ -1,5 +1,7 @@
 import type { Instrument } from "../domain/types";
 import type { QuoteSnapshot } from "../domain/quotes";
+import { parseNumber, toMilli, toPpmFromPercent } from "./parse";
+import type { QuoteHttpTransport } from "./transport";
 
 export const QUOTE_TIMEOUT_MS = 4000;
 const CHUNK_SIZE = 100;
@@ -11,31 +13,6 @@ export type EastmoneyPath = "ulist.np" | "ulist";
 export interface FetchEastmoneyOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
-}
-
-function parseNumber(value: unknown): number | null {
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? value : null;
-  }
-  if (typeof value === "string") {
-    const text = value.trim();
-    if (!text || text === "-") return null;
-    const parsed = Number(text);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-function toMilli(value: unknown): number | null {
-  const parsed = parseNumber(value);
-  if (parsed === null) return null;
-  return Math.round(parsed * 1000);
-}
-
-function toPpm(value: unknown): number | null {
-  const parsed = parseNumber(value);
-  if (parsed === null) return null;
-  return Math.round(parsed * 10_000);
 }
 
 function parseMarket(value: unknown): "sh" | "sz" | null {
@@ -75,7 +52,7 @@ export function parseEastmoneyQuotes(payload: unknown): Map<string, QuoteSnapsho
     if (changeMilli === null && prevCloseMilli !== null) {
       changeMilli = lastMilli - prevCloseMilli;
     }
-    let changePpm = toPpm(row.f3);
+    let changePpm = toPpmFromPercent(row.f3);
     if (changePpm === null && changeMilli !== null && prevCloseMilli && prevCloseMilli > 0) {
       changePpm = Math.round((changeMilli / prevCloseMilli) * 1_000_000);
     }
@@ -120,14 +97,52 @@ export async function fetchEastmoneyQuotes(
 ): Promise<Map<string, QuoteSnapshot>> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? QUOTE_TIMEOUT_MS;
+  return fetchByChunks(instruments, (chunk) =>
+    fetchChunk(chunk, fetchImpl, timeoutMs),
+  );
+}
+
+export async function fetchEastmoneyQuotesViaTransport(
+  instruments: Instrument[],
+  transport: QuoteHttpTransport,
+  timeoutMs = QUOTE_TIMEOUT_MS,
+): Promise<Map<string, QuoteSnapshot>> {
+  return fetchByChunks(instruments, async (chunk) => {
+    let lastError: unknown;
+    const paths: EastmoneyPath[] = ["ulist.np", "ulist"];
+    for (const path of paths) {
+      try {
+        const response = await transport.getText(
+          { url: buildEastmoneyUrl(chunk, path), timeoutMs },
+          "utf-8",
+        );
+        let payload: unknown;
+        try {
+          payload = JSON.parse(response.body);
+        } catch {
+          throw new Error("响应不是有效 JSON");
+        }
+        return parseEastmoneyQuotes(payload);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    const detail = lastError instanceof Error ? lastError.message : "未知错误";
+    throw new Error(`东方财富行情请求失败：${detail}`);
+  });
+}
+
+async function fetchByChunks(
+  instruments: Instrument[],
+  fetchChunkFn: (chunk: Instrument[]) => Promise<Map<string, QuoteSnapshot>>,
+): Promise<Map<string, QuoteSnapshot>> {
   const unique = dedupeById(instruments);
   const quotes = new Map<string, QuoteSnapshot>();
-
   for (let start = 0; start < unique.length; start += CHUNK_SIZE) {
     const chunk = unique.slice(start, start + CHUNK_SIZE);
     if (chunk.length === 0) continue;
     if (start > 0) await sleep(BATCH_DELAY_MS);
-    const parsed = await fetchChunk(chunk, fetchImpl, timeoutMs);
+    const parsed = await fetchChunkFn(chunk);
     for (const [id, snapshot] of parsed) quotes.set(id, snapshot);
   }
   return quotes;
