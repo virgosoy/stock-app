@@ -149,6 +149,38 @@ export async function saveMetaValue(
   await putOne(db, "meta", { key, value });
 }
 
+export async function replaceAllData(
+  db: IDBDatabase,
+  data: AppData,
+): Promise<void> {
+  const storeNames = [
+    "trades",
+    "openingPositions",
+    "watchlist",
+    "settings",
+    "meta",
+    "mirrorIds",
+  ];
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(storeNames, "readwrite");
+    for (const name of storeNames) {
+      tx.objectStore(name).clear();
+    }
+    const trades = tx.objectStore("trades");
+    for (const trade of data.trades) trades.put(trade);
+    const openings = tx.objectStore("openingPositions");
+    for (const opening of data.openingPositions) openings.put(opening);
+    const watchlist = tx.objectStore("watchlist");
+    for (const item of data.watchlist) watchlist.put(item);
+    const settings = tx.objectStore("settings");
+    settings.put({ key: FEE_PRESETS_KEY, value: data.feePresets });
+    settings.put({ key: POLLING_KEY, value: data.polling });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("恢复数据失败"));
+    tx.onabort = () => reject(tx.error ?? new Error("恢复数据失败"));
+  });
+}
+
 export async function clearAllData(db: IDBDatabase): Promise<void> {
   await Promise.all([
     clearStore(db, "trades"),

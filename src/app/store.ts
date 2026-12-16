@@ -13,7 +13,7 @@ import { mergeQuoteSnapshots, type QuoteSnapshot, type QuoteSource } from "../do
 import { canManualRefresh, normalizePolling } from "../domain/polling";
 import type { PollingState, PollingStatus } from "../quotes/poller";
 import { createDefaultQuoteService, type QuoteService } from "../quotes/service";
-import { deleteTradeRecord, loadAppData, loadInstruments, saveFeePresets, saveOpening, savePolling, saveTrade } from "../storage/repos";
+import { deleteTradeRecord, loadAppData, loadInstruments, loadMetaValue, replaceAllData, saveFeePresets, saveMetaValue, saveOpening, savePolling, saveTrade } from "../storage/repos";
 import { openDb } from "../storage/db";
 import { deleteOpeningRecord, deleteWatchlist, saveWatchlist } from "../storage/repos";
 
@@ -43,6 +43,7 @@ export class AppStore {
   legacyCharsetUnsupported = false;
   pollingStatus: PollingStatus = "paused";
   quoteMayBeClosed = false;
+  lastBackupAt: number | null = null;
   private lastManualRefreshAt: number | null = null;
   private quoteInFlight: Promise<boolean> | null = null;
   private quoteService: QuoteService | null = null;
@@ -52,6 +53,8 @@ export class AppStore {
   async init(): Promise<void> {
     this.db = await openDb();
     this.data = await loadAppData(this.db);
+    this.lastBackupAt =
+      (await loadMetaValue<number>(this.db, "lastBackupAt")) ?? null;
     this.quoteService = createDefaultQuoteService();
     this.legacyCharsetUnsupported =
       this.quoteService.legacyCharsetUnsupported;
@@ -311,6 +314,17 @@ export class AppStore {
     const normalized = normalizePolling(polling);
     this.data.polling = normalized;
     await savePolling(this.db, normalized);
+    this.emit();
+  }
+
+  async markBackupDone(at = Date.now()): Promise<void> {
+    this.lastBackupAt = at;
+    await saveMetaValue(this.db, "lastBackupAt", at);
+  }
+
+  async restoreBackup(data: AppData): Promise<void> {
+    await replaceAllData(this.db, data);
+    this.data = await loadAppData(this.db);
     this.emit();
   }
 
