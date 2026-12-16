@@ -1,19 +1,13 @@
 import type { AppStore } from "../store";
 import { el } from "../ui/dom";
 import { formatUnitCost, formatYuan2 } from "../../domain/money";
+import { isTradeable } from "../../domain/instruments";
+import { valuePosition } from "../../domain/portfolio";
 import { navigate } from "../router";
 import { renderTradeRow } from "../ui/trade-row";
 import { formatDateTime } from "../ui/time";
+import { kindLabel, signTone, signedYuan } from "../ui/format";
 import { renderQuoteBar, renderQuoteCard } from "../ui/quote";
-
-function kindLabel(kind: string): string {
-  return kind === "stock" ? "股票" : kind === "etf" ? "ETF" : "指数";
-}
-
-function signedYuan(milli: number): string {
-  const sign = milli > 0 ? "+" : milli < 0 ? "-" : "";
-  return `${sign}${formatYuan2(Math.abs(milli))}`;
-}
 
 export function renderInstrument(store: AppStore, instrumentId: string): HTMLElement {
   const page = el("section", { class: "page" });
@@ -39,7 +33,7 @@ export function renderInstrument(store: AppStore, instrumentId: string): HTMLEle
     return page;
   }
 
-  const tradeable = instrument.kind !== "index";
+  const tradeable = isTradeable(instrument.kind);
   const position = store.getPositionFor(instrument.id);
   const opening = store.getOpeningFor(instrument.id);
   const trades = store.getTradesFor(instrument.id);
@@ -87,7 +81,11 @@ export function renderInstrument(store: AppStore, instrumentId: string): HTMLEle
     );
   }
 
-  if (position) {
+  if (tradeable && position) {
+    const valuation = valuePosition(
+      position,
+      store.getQuote(instrument.id),
+    );
     page.append(
       el(
         "div",
@@ -100,9 +98,22 @@ export function renderInstrument(store: AppStore, instrumentId: string): HTMLEle
           kv("成本总额", `¥${formatYuan2(position.costMilli)}`),
           kv("单位成本", formatUnitCost(position.costMilli, position.quantity)),
           kv(
+            "市值",
+            valuation.marketValueMilli === null
+              ? "—"
+              : `¥${formatYuan2(valuation.marketValueMilli)}`,
+          ),
+          kv(
+            "浮动盈亏",
+            valuation.floatingPnlMilli === null
+              ? "—"
+              : signedYuan(valuation.floatingPnlMilli),
+            signTone(valuation.floatingPnlMilli),
+          ),
+          kv(
             "已实现盈亏",
             signedYuan(position.realizedMilli),
-            position.realizedMilli > 0 ? "up" : position.realizedMilli < 0 ? "down" : "",
+            signTone(position.realizedMilli),
           ),
         ),
         position.quantity < 0
@@ -148,7 +159,7 @@ export function renderInstrument(store: AppStore, instrumentId: string): HTMLEle
     );
   }
 
-  if (opening) {
+  if (tradeable && opening) {
     page.append(
       el(
         "div",
@@ -175,17 +186,19 @@ export function renderInstrument(store: AppStore, instrumentId: string): HTMLEle
     );
   }
 
-  page.append(el("h2", { class: "section-title" }, "交易记录"));
-  if (trades.length === 0) {
-    page.append(el("p", { class: "muted" }, "还没有交易。"));
-  } else {
-    const list = el("div", { class: "card list" });
-    for (const trade of trades) {
-      list.append(
-        renderTradeRow(store, trade, () => navigate(`#/trade/${trade.id}`)),
-      );
+  if (tradeable) {
+    page.append(el("h2", { class: "section-title" }, "交易记录"));
+    if (trades.length === 0) {
+      page.append(el("p", { class: "muted" }, "还没有交易。"));
+    } else {
+      const list = el("div", { class: "card list" });
+      for (const trade of trades) {
+        list.append(
+          renderTradeRow(store, trade, () => navigate(`#/trade/${trade.id}`)),
+        );
+      }
+      page.append(list);
     }
-    page.append(list);
   }
 
   return page;

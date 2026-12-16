@@ -7,6 +7,7 @@ import { renderPositions } from "./pages/positions";
 import { renderRecords } from "./pages/records";
 import { renderSettings } from "./pages/settings";
 import { renderInstrument } from "./pages/instrument";
+import { renderSearch } from "./pages/search";
 import { renderTradeForm } from "./pages/trade-form";
 import { renderOpeningForm } from "./pages/opening-form";
 import { isQuoteSnapshotStale, normalizePolling } from "../domain/polling";
@@ -25,6 +26,8 @@ function titleFor(route: Route, store: AppStore): string {
       return "记录";
     case "settings":
       return "设置";
+    case "search":
+      return "搜索标的";
     case "instrument":
       return store.instrumentName(route.id);
     case "trade":
@@ -43,7 +46,6 @@ function activeTab(route: Route): string {
   if (route.name === "settings") return "settings";
   return "positions";
 }
-
 export function renderApp(root: HTMLElement, store: AppStore): void {
   clear(root);
 
@@ -127,6 +129,9 @@ export function renderApp(root: HTMLElement, store: AppStore): void {
         case "settings":
           main.append(renderSettings(store));
           break;
+        case "search":
+          main.append(renderSearch(store));
+          break;
         case "instrument":
           main.append(renderInstrument(store, route.id));
           break;
@@ -151,7 +156,7 @@ export function renderApp(root: HTMLElement, store: AppStore): void {
 
   store.subscribe((scope) => {
     const route = parseRoute(location.hash);
-    if (route.name === "trade" || route.name === "opening") return;
+    if (route.name === "trade" || route.name === "opening" || route.name === "search") return;
     if (route.name === "settings" && scope === "quotes") return;
     render();
   });
@@ -161,6 +166,7 @@ export function renderApp(root: HTMLElement, store: AppStore): void {
     if (
       route.name === "trade" ||
       route.name === "opening" ||
+      route.name === "search" ||
       route.name === "settings"
     ) {
       return;

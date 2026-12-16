@@ -1,14 +1,11 @@
 import type { AppStore } from "../store";
 import { el } from "../ui/dom";
 import { formatUnitCost, formatYuan2 } from "../../domain/money";
+import { summarizePositions, valuePosition } from "../../domain/portfolio";
 import { navigate } from "../router";
 import { instrumentsBanner } from "../ui/banners";
+import { signTone, signedYuan } from "../ui/format";
 import { renderQuoteBar, renderQuoteLine } from "../ui/quote";
-
-function signedYuan(milli: number): string {
-  const sign = milli > 0 ? "+" : milli < 0 ? "-" : "";
-  return `${sign}${formatYuan2(Math.abs(milli))}`;
-}
 
 function stat(label: string, value: string, tone = ""): HTMLElement {
   return el(
@@ -32,6 +29,7 @@ export function renderPositions(store: AppStore): HTMLElement {
     (sum, item) => sum + item.realizedMilli,
     0,
   );
+  const summary = summarizePositions(positions, store.quotes);
 
   const quoteIds = [
     ...positions.map((position) => position.instrumentId),
@@ -43,14 +41,43 @@ export function renderPositions(store: AppStore): HTMLElement {
     el(
       "div",
       { class: "summary-grid" },
-      stat("持仓成本", `¥${formatYuan2(totalCost)}`),
+      stat(
+        "总市值",
+        summary.totalMarketValueMilli === null
+          ? "—"
+          : `¥${formatYuan2(summary.totalMarketValueMilli)}`,
+      ),
+      stat(
+        "总盈亏",
+        summary.totalFloatingPnlMilli === null
+          ? "—"
+          : signedYuan(summary.totalFloatingPnlMilli),
+        signTone(summary.totalFloatingPnlMilli),
+      ),
+      stat("成本总额", `¥${formatYuan2(totalCost)}`),
       stat(
         "已实现盈亏",
         signedYuan(totalRealized),
-        totalRealized > 0 ? "up" : totalRealized < 0 ? "down" : "",
+        signTone(totalRealized),
       ),
     ),
   );
+
+  if (summary.missingQuoteCount > 0) {
+    const allMissing =
+      positions.length > 0 &&
+      summary.missingQuoteCount ===
+        positions.filter((position) => position.quantity !== 0).length;
+    page.append(
+      el(
+        "div",
+        { class: "banner banner-warn" },
+        allMissing
+          ? "持仓均无行情，总市值与总盈亏暂无法计算。"
+          : "部分持仓无行情，总市值与总盈亏仅汇总有行情的持仓。",
+      ),
+    );
+  }
 
   if (positions.length === 0) {
     page.append(
@@ -80,6 +107,11 @@ export function renderPositions(store: AppStore): HTMLElement {
       const instrument = store.getInstrument(position.instrumentId);
       const name = instrument?.name ?? position.instrumentId;
       const code = instrument?.code ?? "";
+      const valuation = valuePosition(
+        position,
+        store.getQuote(position.instrumentId),
+      );
+      const pnlTone = signTone(valuation.floatingPnlMilli);
       list.append(
         el(
           "button",
@@ -103,7 +135,9 @@ export function renderPositions(store: AppStore): HTMLElement {
             el(
               "div",
               { class: "row-sub" },
-              `数量 ${position.quantity} · 单位成本 ${formatUnitCost(
+              `数量 ${position.quantity} · 成本总额 ¥${formatYuan2(
+                position.costMilli,
+              )} · 单位成本 ${formatUnitCost(
                 position.costMilli,
                 position.quantity,
               )}`,
@@ -113,19 +147,19 @@ export function renderPositions(store: AppStore): HTMLElement {
           el(
             "div",
             { class: "row-end" },
-            el("div", { class: "row-value" }, `¥${formatYuan2(position.costMilli)}`),
             el(
               "div",
-              {
-                class: `row-sub ${
-                  position.realizedMilli > 0
-                    ? "up"
-                    : position.realizedMilli < 0
-                      ? "down"
-                      : ""
-                }`,
-              },
-              `已实现 ${signedYuan(position.realizedMilli)}`,
+              { class: "row-value" },
+              valuation.marketValueMilli === null
+                ? "市值 —"
+                : `市值 ¥${formatYuan2(valuation.marketValueMilli)}`,
+            ),
+            el(
+              "div",
+              { class: `row-sub ${pnlTone}` },
+              valuation.floatingPnlMilli === null
+                ? "浮动 —"
+                : `浮动 ${signedYuan(valuation.floatingPnlMilli)}`,
             ),
           ),
         ),
@@ -134,11 +168,57 @@ export function renderPositions(store: AppStore): HTMLElement {
     page.append(list);
   }
 
-  if (store.data.watchlist.length > 0) {
-    const watchSection = el("div", { class: "section" });
-    watchSection.append(el("h2", { class: "section-title" }, "自选"));
+  const watchlist = store.data.watchlist;
+  const watchSection = el("div", { class: "section" });
+  const watchHeader = el(
+    "div",
+    { class: "toolbar" },
+    el(
+      "div",
+      { class: "toolbar-title" },
+      el("h2", { class: "section-title" }, "自选"),
+    ),
+  );
+  if (watchlist.length > 0) {
+    watchHeader.append(
+      el(
+        "button",
+        {
+          class: "btn btn-small",
+          type: "button",
+          onclick: () => navigate("#/search"),
+        },
+        "搜索标的",
+      ),
+    );
+  }
+  watchSection.append(watchHeader);
+
+  if (watchlist.length === 0) {
+    watchSection.append(
+      el(
+        "div",
+        { class: "empty empty-inline" },
+        el("div", { class: "empty-title" }, "还没有自选"),
+        el("p", { class: "muted" }, "搜索标的并加入自选，随时查看行情。"),
+        el(
+          "div",
+          { class: "empty-actions" },
+          el(
+            "button",
+            {
+              class: "btn btn-primary",
+              type: "button",
+              onclick: () => navigate("#/search"),
+            },
+            "搜索标的",
+          ),
+        ),
+      ),
+    );
+  } else {
     const watchList = el("div", { class: "card list" });
-    for (const item of store.data.watchlist) {
+    for (const item of watchlist) {
       const instrument = store.getInstrument(item.instrumentId);
       watchList.append(
         el(
@@ -164,8 +244,8 @@ export function renderPositions(store: AppStore): HTMLElement {
       );
     }
     watchSection.append(watchList);
-    page.append(watchSection);
   }
+  page.append(watchSection);
 
   page.append(
     el(

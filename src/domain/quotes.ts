@@ -48,6 +48,14 @@ export function formatQuotePrice(
   return formatPrice(quote.lastMilli, priceDecimals);
 }
 
+export function formatQuotePriceValue(
+  milli: number | null | undefined,
+  priceDecimals: 2 | 3,
+): string {
+  if (milli === null || milli === undefined || milli <= 0) return "—";
+  return formatPrice(milli, priceDecimals);
+}
+
 export function formatQuoteChange(
   changeMilli: number | null | undefined,
   priceDecimals: 2 | 3,

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   formatQuoteChange,
   formatQuoteChangePercent,
+  formatQuotePriceValue,
   formatQuotePrice,
   mergeQuoteSnapshots,
   quoteChangeTone,
@@ -98,6 +99,20 @@ describe("quote formatting", () => {
     expect(formatQuotePrice(undefined, 2)).toBe("—");
     expect(formatQuotePrice({ ...maotai, lastMilli: null }, 2)).toBe("—");
     expect(formatQuotePrice({ ...maotai, lastMilli: 0 }, 2)).toBe("—");
+  });
+
+  it("formats open/high/low/prevClose fields at instrument precision", () => {
+    expect(formatQuotePriceValue(1_510_000, 2)).toBe("1510.00");
+    expect(formatQuotePriceValue(1_548_000, 2)).toBe("1548.00");
+    expect(formatQuotePriceValue(1_530_000, 2)).toBe("1530.00");
+    expect(formatQuotePriceValue(1_504_400, 2)).toBe("1504.40");
+    expect(formatQuotePriceValue(4_080, 3)).toBe("4.080");
+  });
+
+  it("shows a dash for missing or non-positive quote fields", () => {
+    expect(formatQuotePriceValue(null, 2)).toBe("—");
+    expect(formatQuotePriceValue(undefined, 2)).toBe("—");
+    expect(formatQuotePriceValue(0, 2)).toBe("—");
   });
 
   it("formats signed change at instrument precision", () => {

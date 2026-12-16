@@ -58,6 +58,9 @@ describe("parseEastmoneyQuotes", () => {
     expect(maotai.instrumentId).toBe("sh600519");
     expect(maotai.lastMilli).toBe(1_542_000);
     expect(maotai.prevCloseMilli).toBe(1_504_400);
+    expect(maotai.openMilli).toBe(1_510_000);
+    expect(maotai.highMilli).toBe(1_548_000);
+    expect(maotai.lowMilli).toBe(1_530_000);
     expect(maotai.changeMilli).toBe(37_600);
     expect(maotai.changePpm).toBe(25_000);
     expect(maotai.quoteAt).toBe(1_760_000_000_000);
@@ -99,7 +102,7 @@ describe("buildEastmoneyUrl", () => {
     expect(url).toContain("invt=2");
     expect(url).toContain("fid=f3");
     expect(url).toContain("secids=1.600519,0.159915,1.000001");
-    expect(url).toContain("fields=f2,f3,f4,f12,f13,f14,f18,f124");
+    expect(url).toContain("fields=f2,f3,f4,f12,f13,f14,f15,f16,f17,f18,f124");
   });
 
   it("supports the alternate ulist path", () => {

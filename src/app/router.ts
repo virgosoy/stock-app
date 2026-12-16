@@ -2,6 +2,7 @@ export type Route =
   | { name: "positions" }
   | { name: "records" }
   | { name: "settings" }
+  | { name: "search" }
   | { name: "instrument"; id: string }
   | { name: "trade"; id?: string; instrumentId?: string }
   | { name: "opening"; instrumentId: string };
@@ -14,6 +15,7 @@ export function parseRoute(hash: string): Route {
 
   if (parts[0] === "records") return { name: "records" };
   if (parts[0] === "settings") return { name: "settings" };
+  if (parts[0] === "search") return { name: "search" };
   if (parts[0] === "instrument" && parts[1]) {
     return { name: "instrument", id: parts[1] };
   }

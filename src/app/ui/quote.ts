@@ -5,6 +5,7 @@ import {
   QUOTE_SOURCE_LABELS,
   formatQuoteChange,
   formatQuoteChangePercent,
+  formatQuotePriceValue,
   formatQuotePrice,
   quoteChangeTone,
 } from "../../domain/quotes";
@@ -148,6 +149,8 @@ export function renderQuoteCard(
   store: AppStore,
   instrumentId: string,
 ): HTMLElement {
+  const instrument = store.getInstrument(instrumentId);
+  const decimals = instrument?.priceDecimals ?? 2;
   const quote = store.getQuote(instrumentId);
   const view = quoteView(store, instrumentId);
   const source = quote
@@ -156,22 +159,28 @@ export function renderQuoteCard(
   return el(
     "div",
     { class: "card quote-card" },
+    el("div", { class: "muted small" }, "现价"),
     el(
       "div",
       { class: "quote-card-main" },
       el("div", { class: `quote-card-price ${view.tone}` }, view.price),
-      el(
-        "div",
-        { class: "quote-card-change" },
-        el("span", { class: view.tone }, view.change),
-        " ",
-        el("span", { class: view.tone }, view.percent),
-      ),
       staleBadge(isStaleQuote(store, quote)),
     ),
     el(
       "div",
+      { class: "quote-card-change" },
+      el("span", { class: "muted small" }, "涨跌 "),
+      el("span", { class: view.tone }, view.change),
+      el("span", { class: "muted small" }, " 涨跌幅 "),
+      el("span", { class: view.tone }, view.percent),
+    ),
+    el(
+      "div",
       { class: "kv-grid" },
+      kv("今开", formatQuotePriceValue(quote?.openMilli, decimals)),
+      kv("最高", formatQuotePriceValue(quote?.highMilli, decimals)),
+      kv("最低", formatQuotePriceValue(quote?.lowMilli, decimals)),
+      kv("昨收", formatQuotePriceValue(quote?.prevCloseMilli, decimals)),
       kv("数据时间", quote?.quoteAt ? formatDateTime(quote.quoteAt) : "—"),
       kv("来源", source),
     ),

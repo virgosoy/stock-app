@@ -6,7 +6,8 @@ import type { QuoteHttpTransport } from "./transport";
 export const QUOTE_TIMEOUT_MS = 4000;
 const CHUNK_SIZE = 100;
 const BATCH_DELAY_MS = 200;
-export const EASTMONEY_FIELDS = "f2,f3,f4,f12,f13,f14,f18,f124";
+export const EASTMONEY_FIELDS =
+  "f2,f3,f4,f12,f13,f14,f15,f16,f17,f18,f124";
 
 export type EastmoneyPath = "ulist.np" | "ulist";
 
