@@ -48,5 +48,9 @@ npm run build:instruments
 
 ## 部署
 
-- 仓库：`virgosoy/stock-app`
-- Vite `base` 为 `/stock-app/`（仅 build 时），发布 `dist/` 到 GitHub Pages。
+- 仓库：`virgosoy/stock-app`，线上地址 `https://virgosoy.github.io/stock-app/`。
+- GitHub Actions：`.github/workflows/deploy.yml`；push 到 `master`（或手动触发 `workflow_dispatch`）后执行 `npm ci` → `npm test` → `npm run build`，发布 `dist/` 到 GitHub Pages。
+- 首次部署前在仓库 Settings → Pages → Build and deployment → Source 选择「GitHub Actions」。
+- Vite `base`：生产构建与 `npm run preview` 为 `/stock-app/`，开发服务器为 `/`。
+- 本地验证生产构建：`npm run build && npm run preview`，打开 `http://localhost:4173/stock-app/`（代码表位于 `/stock-app/data/instruments.json`）。
+- 不注册 Service Worker；设置 → 关于显示版本号（来自 `package.json`）、构建时间与 Service Worker 状态。

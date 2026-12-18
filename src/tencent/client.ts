@@ -26,8 +26,9 @@ import {
   type McpTransport,
 } from "./transport";
 import { TENCENT_MCP_ENDPOINT } from "../domain/tencent";
+import { APP_VERSION } from "../domain/backup";
 
-const DEFAULT_CLIENT_INFO = { name: "stock-app", version: "0.1.0" } as const;
+const DEFAULT_CLIENT_INFO = { name: "stock-app", version: APP_VERSION } as const;
 const LIST_FIELDS_PAGE_SIZE = 100;
 const LIST_RECORDS_PAGE_SIZE = 100;
 const RECORD_BATCH_SIZE = 100;

@@ -13,13 +13,7 @@ import { navigate } from "../router";
 import { newId } from "../store";
 import { bridgeLabel } from "../ui/bridge";
 import { instrumentsBanner } from "../ui/banners";
-import { formatDateTime } from "../ui/time";
-import {
-  POLLING_MAX_MS,
-  POLLING_MIN_MS,
-  normalizePolling,
-} from "../../domain/polling";
-import { buildBackupJson } from "../../domain/backup";
+import { APP_VERSION, buildBackupJson } from "../../domain/backup";
 import { readFileAsText, shareBackup } from "../ui/backup-transfer";
 import { backupFilename, createImportFlow } from "../ui/backup-import";
 import type { TencentSettings } from "../../domain/types";
@@ -27,6 +21,13 @@ import type { TencentTableRole } from "../../tencent/client";
 import type { MirrorSnapshot } from "../../tencent/sync";
 import { TENCENT_TABLES, type TableValidationResult } from "../../tencent/schema";
 import { redactSecret } from "../../tencent/errors";
+import { formatDateTime } from "../ui/time";
+import { BUILD_TIME_MS, detectServiceWorkerStatus } from "../ui/build-info";
+import {
+  POLLING_MAX_MS,
+  POLLING_MIN_MS,
+  normalizePolling,
+} from "../../domain/polling";
 
 function sectionCard(title: string, ...children: Array<Node | string | null>): HTMLElement {
   return el(
@@ -1419,16 +1420,50 @@ function renderStorage(store: AppStore): HTMLElement {
 }
 
 function renderAbout(store: AppStore): HTMLElement {
+  const buildTime = Number.isFinite(BUILD_TIME_MS)
+    ? formatDateTime(BUILD_TIME_MS)
+    : "未知";
+  const serviceWorkerStatus = el("div", { class: "kv-value" }, "检测中…");
+  void detectServiceWorkerStatus().then((status) => {
+    serviceWorkerStatus.textContent = status;
+  });
   return sectionCard(
     "关于",
-    el("div", { class: "kv-grid" },
-      el("div", { class: "kv" }, el("div", { class: "kv-label" }, "版本"), el("div", { class: "kv-value" }, "0.1.0 · M1")),
+    el(
+      "div",
+      { class: "kv-grid" },
+      el("div", { class: "kv" }, el("div", { class: "kv-label" }, "版本"), el("div", { class: "kv-value" }, APP_VERSION)),
+      el("div", { class: "kv" }, el("div", { class: "kv-label" }, "构建时间"), el("div", { class: "kv-value" }, buildTime)),
       el("div", { class: "kv" }, el("div", { class: "kv-label" }, "环境"), el("div", { class: "kv-value" }, bridgeLabel())),
+      el("div", { class: "kv" }, el("div", { class: "kv-label" }, "Service Worker"), serviceWorkerStatus),
     ),
     el(
       "p",
       { class: "muted small" },
       `数据只存本地 IndexedDB。代码表生成时间：${store.instrumentsGeneratedAt || "未加载"}。`,
+    ),
+    el(
+      "p",
+      { class: "muted small" },
+      el(
+        "a",
+        {
+          href: "https://github.com/virgosoy/stock-app/blob/master/GLOSSARY.md",
+          target: "_blank",
+          rel: "noopener noreferrer",
+        },
+        "领域语言 GLOSSARY",
+      ),
+      " · ",
+      el(
+        "a",
+        {
+          href: "https://github.com/virgosoy/stock-app/tree/master/docs/adr",
+          target: "_blank",
+          rel: "noopener noreferrer",
+        },
+        "架构决策 ADR",
+      ),
     ),
   );
 }

@@ -22,7 +22,7 @@ import { sha256Hex } from "./sha256";
 
 export const BACKUP_APP = "stock-app";
 export const BACKUP_FORMAT_VERSION = 1;
-export const APP_VERSION = "0.1.0";
+export const APP_VERSION: string = __APP_VERSION__;
 export const MAX_PRECISION_WARNINGS = 20;
 
 export interface BackupTrade {
