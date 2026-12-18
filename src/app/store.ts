@@ -1,25 +1,47 @@
 import type {
   AppData,
   FeePreset,
+  GistSettings,
   Instrument,
   OpeningPosition,
   PollingSettings,
   Trade,
   WatchlistItem,
 } from "../domain/types";
-import { DEFAULT_POLLING } from "../domain/types";
+import { DEFAULT_GIST_SETTINGS, DEFAULT_POLLING } from "../domain/types";
+import { buildBackupJson } from "../domain/backup";
 import { deriveAllPositions, isBackfilled, latestOpeningByInstrument, type PositionState } from "../domain/positions";
 import { mergeQuoteSnapshots, type QuoteSnapshot, type QuoteSource } from "../domain/quotes";
 import { canManualRefresh, normalizePolling } from "../domain/polling";
 import type { PollingState, PollingStatus } from "../quotes/poller";
 import { createDefaultQuoteService, type QuoteService } from "../quotes/service";
-import { deleteTradeRecord, loadAppData, loadInstruments, loadMetaValue, replaceAllData, saveFeePresets, saveMetaValue, saveOpening, savePolling, saveTrade } from "../storage/repos";
+import { GistBackupScheduler } from "../gist/auto-backup";
+import {
+  createDefaultGistClient,
+  GistClient,
+  redactToken,
+} from "../gist/client";
+import { normalizeGistSettings } from "../domain/gist";
+import {
+  deleteTradeRecord,
+  loadAppData,
+  loadGistSettings,
+  loadInstruments,
+  loadMetaValue,
+  replaceAllData,
+  saveFeePresets,
+  saveGistSettings as persistGistSettings,
+  saveMetaValue,
+  saveOpening,
+  savePolling,
+  saveTrade,
+} from "../storage/repos";
 import { openDb } from "../storage/db";
 import { deleteOpeningRecord, deleteWatchlist, saveWatchlist } from "../storage/repos";
 
 type Listener = (scope: EmitScope) => void;
 
-export type EmitScope = "data" | "quotes";
+export type EmitScope = "data" | "quotes" | "gist" | "backup";
 
 export function newId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -44,9 +66,15 @@ export class AppStore {
   pollingStatus: PollingStatus = "paused";
   quoteMayBeClosed = false;
   lastBackupAt: number | null = null;
+  gistSettings: GistSettings = { ...DEFAULT_GIST_SETTINGS };
+  lastGistBackupAt: number | null = null;
+  lastGistError = "";
+  gistBusy = false;
   private lastManualRefreshAt: number | null = null;
   private quoteInFlight: Promise<boolean> | null = null;
   private quoteService: QuoteService | null = null;
+  private gistClient: GistClient | null = null;
+  private gistScheduler: GistBackupScheduler | null = null;
   private instrumentMap = new Map<string, Instrument>();
   private listeners = new Set<Listener>();
 
@@ -55,6 +83,23 @@ export class AppStore {
     this.data = await loadAppData(this.db);
     this.lastBackupAt =
       (await loadMetaValue<number>(this.db, "lastBackupAt")) ?? null;
+    this.gistSettings = await loadGistSettings(this.db);
+    this.lastGistBackupAt =
+      (await loadMetaValue<number>(this.db, "lastGistBackupAt")) ?? null;
+    this.lastGistError =
+      (await loadMetaValue<string>(this.db, "lastGistError")) ?? "";
+    this.gistScheduler = new GistBackupScheduler({
+      env: {
+        setTimeout: (callback, ms) => window.setTimeout(callback, ms),
+        clearTimeout: (handle) => window.clearTimeout(handle as number),
+      },
+      getSettings: () => this.gistSettings,
+      runBackup: () => this.pushGistBackup(),
+    });
+    this.gistScheduler.start();
+    this.subscribe((scope) => {
+      if (scope === "data") this.gistScheduler?.onDataChange();
+    });
     this.quoteService = createDefaultQuoteService();
     this.legacyCharsetUnsupported =
       this.quoteService.legacyCharsetUnsupported;
@@ -320,12 +365,111 @@ export class AppStore {
   async markBackupDone(at = Date.now()): Promise<void> {
     this.lastBackupAt = at;
     await saveMetaValue(this.db, "lastBackupAt", at);
+    this.emit("backup");
+  }
+
+  private getGistClient(): GistClient {
+    return (this.gistClient ??= createDefaultGistClient());
+  }
+
+  async saveGistSettings(settings: GistSettings): Promise<void> {
+    const normalized = normalizeGistSettings(settings);
+    if (normalized.enabled && !normalized.token) {
+      throw new Error("启用自动备份需要填写 PAT（需要 gist 权限）");
+    }
+    this.gistSettings = normalized;
+    await persistGistSettings(this.db, normalized);
+    this.gistScheduler?.onSettingsChange();
+    this.emit("gist");
+  }
+
+  async backupToGistNow(): Promise<boolean> {
+    if (!this.gistSettings.token) {
+      this.lastGistError = "请先填写 GitHub PAT";
+      this.emit("gist");
+      return false;
+    }
+    if (!this.gistScheduler) return false;
+    await this.gistScheduler.backupNow();
+    return this.lastGistError === "";
+  }
+
+  async fetchGistBackup(): Promise<string> {
+    const token = this.gistSettings.token;
+    if (!token) throw new Error("请先填写 GitHub PAT");
+    const gistId = this.gistSettings.gistId;
+    if (!gistId) throw new Error("还没有 Gist ID，请先完成一次备份");
+    try {
+      return await this.getGistClient().fetch({ token, gistId });
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      throw new Error(redactToken(raw, token) || "从 Gist 读取失败");
+    }
+  }
+
+  private async pushGistBackup(): Promise<boolean> {
+    const token = this.gistSettings.token;
+    if (!token) {
+      this.lastGistError = "请先填写 GitHub PAT";
+      try {
+        await saveMetaValue(this.db, "lastGistError", this.lastGistError);
+      } catch {
+        // 本地存储失败不影响后续使用。
+      }
+      this.emit("gist");
+      return false;
+    }
+    this.gistBusy = true;
+    this.emit("gist");
+    const exportedAt = Date.now();
+    let gistId: string;
+    try {
+      const json = buildBackupJson(this.data, this.instruments, exportedAt);
+      const result = await this.getGistClient().push({
+        token,
+        gistId: this.gistSettings.gistId,
+        content: json,
+      });
+      gistId = result.gistId;
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      this.lastGistError = redactToken(raw, token) || "GitHub 备份失败";
+      try {
+        await saveMetaValue(this.db, "lastGistError", this.lastGistError);
+      } catch {
+        // 本地存储失败不影响后续使用。
+      }
+      this.gistBusy = false;
+      this.emit("gist");
+      return false;
+    }
+    try {
+      if (gistId && gistId !== this.gistSettings.gistId) {
+        this.gistSettings = { ...this.gistSettings, gistId };
+        await persistGistSettings(this.db, this.gistSettings);
+      }
+      this.lastGistBackupAt = exportedAt;
+      this.lastGistError = "";
+      await Promise.all([
+        saveMetaValue(this.db, "lastGistBackupAt", exportedAt),
+        saveMetaValue(this.db, "lastGistError", ""),
+      ]);
+      return true;
+    } finally {
+      this.gistBusy = false;
+      this.emit("gist");
+    }
   }
 
   async restoreBackup(data: AppData): Promise<void> {
     await replaceAllData(this.db, data);
     this.data = await loadAppData(this.db);
-    this.emit();
+    this.lastBackupAt = null;
+    this.gistSettings = { ...DEFAULT_GIST_SETTINGS };
+    this.lastGistBackupAt = null;
+    this.lastGistError = "";
+    this.gistScheduler?.onSettingsChange();
+    this.emit("data");
   }
 
   async bulkRecalculateFees(ids: string[], preset: FeePreset): Promise<void> {

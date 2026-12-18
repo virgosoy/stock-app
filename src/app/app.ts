@@ -156,6 +156,7 @@ export function renderApp(root: HTMLElement, store: AppStore): void {
 
   store.subscribe((scope) => {
     const route = parseRoute(location.hash);
+    if (scope === "gist" || scope === "backup") return;
     if (route.name === "trade" || route.name === "opening" || route.name === "search") return;
     if (route.name === "settings" && scope === "quotes") return;
     render();

@@ -1,5 +1,5 @@
 import type { AppStore } from "../store";
-import type { FeePreset } from "../../domain/types";
+import type { FeePreset, GistSettings } from "../../domain/types";
 import {
   formatRatePercent,
   formatUnitCost,
@@ -8,7 +8,7 @@ import {
   parseYuan2ToMilli,
   roundDiv,
 } from "../../domain/money";
-import { el, clear, labeled, badge, append } from "../ui/dom";
+import { el, clear, labeled, badge } from "../ui/dom";
 import { navigate } from "../router";
 import { newId } from "../store";
 import { bridgeLabel } from "../ui/bridge";
@@ -19,12 +19,9 @@ import {
   POLLING_MIN_MS,
   normalizePolling,
 } from "../../domain/polling";
-import {
-  buildBackupJson,
-  parseBackupJson,
-  type ParsedBackup,
-} from "../../domain/backup";
+import { buildBackupJson } from "../../domain/backup";
 import { readFileAsText, shareBackup } from "../ui/backup-transfer";
+import { backupFilename, createImportFlow } from "../ui/backup-import";
 
 function sectionCard(title: string, ...children: Array<Node | string | null>): HTMLElement {
   return el(
@@ -43,6 +40,7 @@ export function renderSettings(store: AppStore): HTMLElement {
   page.append(renderOpenings(store));
   page.append(renderPolling(store));
   page.append(renderBackup(store));
+  page.append(renderGist(store));
   page.append(renderStorage(store));
   page.append(renderAbout(store));
   return page;
@@ -328,26 +326,10 @@ function renderPolling(store: AppStore): HTMLElement {
   return card;
 }
 
-function backupFilename(ms: number): string {
-  const stamp = formatDateTime(ms).replace(/[-: ]/g, "");
-  return `stock-app-backup-${stamp}.json`;
-}
-
-function kvCell(label: string, value: string): HTMLElement {
-  return el(
-    "div",
-    { class: "kv" },
-    el("div", { class: "kv-label" }, label),
-    el("div", { class: "kv-value" }, value),
-  );
-}
-
 function renderBackup(store: AppStore): HTMLElement {
   const card = el("div", { class: "card" });
   const exportFeedback = el("div", { class: "field-hint" });
   const exportFallback = el("div");
-  const importError = el("div", { class: "form-error hidden" });
-  const importPreview = el("div");
   const lastBackupLabel = el(
     "div",
     { class: "field-hint" },
@@ -355,6 +337,19 @@ function renderBackup(store: AppStore): HTMLElement {
       store.lastBackupAt !== null ? formatDateTime(store.lastBackupAt) : "从未备份"
     }`,
   );
+  const importFlow = createImportFlow(store);
+  const unsubscribe = store.subscribe((scope) => {
+    if (!card.isConnected) {
+      unsubscribe();
+      return;
+    }
+    if (scope !== "backup") return;
+    lastBackupLabel.textContent = `最后备份时间：${
+      store.lastBackupAt !== null
+        ? formatDateTime(store.lastBackupAt)
+        : "从未备份"
+    }`;
+  });
 
   async function exportCurrent(): Promise<void> {
     const now = Date.now();
@@ -368,7 +363,6 @@ function renderBackup(store: AppStore): HTMLElement {
       );
       if (outcome !== "cancelled") {
         await store.markBackupDone(now);
-        lastBackupLabel.textContent = `最后备份时间：${formatDateTime(now)}`;
       }
     } catch (error) {
       exportFeedback.textContent = `导出失败：${
@@ -393,8 +387,8 @@ function renderBackup(store: AppStore): HTMLElement {
     fileInput.value = "";
     if (!file) return;
     void readFileAsText(file).then(
-      (text) => handleImportText(text),
-      (error: unknown) => showImportError(error),
+      (text) => importFlow.handleText(text),
+      (error: unknown) => importFlow.showError(error),
     );
   });
 
@@ -404,185 +398,6 @@ function renderBackup(store: AppStore): HTMLElement {
     placeholder: "粘贴备份 JSON 内容…",
   }) as HTMLTextAreaElement;
 
-  function showImportError(error: unknown): void {
-    importError.textContent =
-      error instanceof Error ? error.message : String(error);
-    importError.classList.remove("hidden");
-  }
-
-  function handleImportText(text: string): void {
-    importError.classList.add("hidden");
-    clear(importPreview);
-    if (!text.trim()) {
-      showImportError("没有可导入的内容");
-      return;
-    }
-    let parsed: ParsedBackup;
-    try {
-      parsed = parseBackupJson(text, store.instruments);
-    } catch (error) {
-      showImportError(error);
-      return;
-    }
-    renderImportPreview(parsed);
-  }
-
-  function renderImportPreview(parsed: ParsedBackup): void {
-    // 替换前先为当前数据生成一份预恢复备份，供用户复制或分享。
-    const currentBackupAt = Date.now();
-    const currentBackupJson = buildBackupJson(
-      store.data,
-      store.instruments,
-      currentBackupAt,
-    );
-    const currentBackupFeedback = el("div", { class: "field-hint" });
-    const currentBackupFallback = el("div");
-    const saveCurrentButton = el(
-      "button",
-      {
-        class: "btn btn-small",
-        type: "button",
-        onclick: async () => {
-          const outcome = await shareBackup(
-            currentBackupJson,
-            backupFilename(currentBackupAt),
-            currentBackupFeedback,
-            currentBackupFallback,
-          );
-          if (outcome !== "cancelled") {
-            await store.markBackupDone(currentBackupAt);
-            lastBackupLabel.textContent = `最后备份时间：${formatDateTime(
-              currentBackupAt,
-            )}`;
-          }
-        },
-      },
-      "复制/分享当前数据备份",
-    );
-
-    const { summary } = parsed;
-    const dateRange =
-      summary.earliestTradeAt !== null && summary.latestTradeAt !== null
-        ? `${formatDateTime(summary.earliestTradeAt)} – ${formatDateTime(summary.latestTradeAt)}`
-        : "无交易";
-    const warningBanner =
-      parsed.warningTotal > 0
-        ? el(
-            "div",
-            { class: "banner banner-warn" },
-            el(
-              "div",
-              {},
-              `价格精度警告 ${parsed.warningTotal} 条（不阻塞恢复${
-                parsed.warningTotal > parsed.warnings.length
-                  ? `，仅列出前 ${parsed.warnings.length} 条`
-                  : ""
-              }）：`,
-            ),
-            ...parsed.warnings.map((warning) =>
-              el("div", { class: "banner-detail" }, warning),
-            ),
-          )
-        : null;
-
-    const restoreError = el("div", { class: "form-error hidden" });
-    const restoreButton = el(
-      "button",
-      {
-        class: "btn btn-danger",
-        type: "button",
-        onclick: async () => {
-          restoreButton.disabled = true;
-          restoreError.classList.add("hidden");
-          try {
-            await store.restoreBackup(parsed.data);
-            location.reload();
-          } catch (error) {
-            restoreButton.disabled = false;
-            restoreError.textContent = `恢复失败：${
-              error instanceof Error ? error.message : String(error)
-            }`;
-            restoreError.classList.remove("hidden");
-          }
-        },
-      },
-      "确认替换全部数据",
-    );
-    const cancelButton = el(
-      "button",
-      {
-        class: "btn",
-        type: "button",
-        onclick: () => {
-          confirmPanel.classList.add("hidden");
-          startButton.disabled = false;
-        },
-      },
-      "取消",
-    );
-    const confirmPanel = el(
-      "div",
-      { class: "backup-confirm hidden" },
-      el(
-        "div",
-        {},
-        "将用此备份整体替换本机全部数据（交易、期初持仓、自选、费用预设、轮询设置），并清除本机的 Gist / 腾讯文档配置与镜像映射（token 不在备份中）。此操作不可撤销。",
-      ),
-      restoreError,
-      el("div", { class: "form-actions" }, restoreButton, cancelButton),
-    );
-    const startButton = el(
-      "button",
-      {
-        class: "btn btn-primary",
-        type: "button",
-        onclick: () => {
-          confirmPanel.classList.remove("hidden");
-          startButton.disabled = true;
-          confirmPanel.scrollIntoView({ block: "nearest" });
-        },
-      },
-      "下一步：确认恢复",
-    );
-
-    append(importPreview, [
-      el(
-        "div",
-        { class: "backup-preview" },
-        el("h3", { class: "section-title" }, "备份摘要"),
-        el(
-          "div",
-          { class: "kv-grid" },
-          kvCell("交易", `${summary.trades} 笔`),
-          kvCell("期初持仓", `${summary.openingPositions} 条`),
-          kvCell("自选", `${summary.watchlist} 只`),
-          kvCell("费用预设", `${summary.feePresets} 条`),
-          kvCell("交易日期范围", dateRange),
-          kvCell(
-            "导出时间",
-            summary.exportedAt ? formatDateTime(summary.exportedAt) : "未提供",
-          ),
-        ),
-      ),
-      warningBanner,
-      el(
-        "div",
-        { class: "backup-pre" },
-        el("div", { class: "field-label" }, "先保存当前数据（预恢复备份）"),
-        el(
-          "div",
-          { class: "field-hint" },
-          "替换前已生成当前数据的预恢复备份。建议先复制或分享保存，以便需要时回滚。",
-        ),
-        el("div", { class: "form-actions" }, saveCurrentButton),
-        currentBackupFeedback,
-        currentBackupFallback,
-      ),
-      el("div", { class: "form-actions" }, startButton),
-      confirmPanel,
-    ]);
-  }
-
   const fileButton = el(
     "button",
     { class: "btn", type: "button", onclick: () => fileInput.click() },
@@ -590,7 +405,11 @@ function renderBackup(store: AppStore): HTMLElement {
   );
   const pasteButton = el(
     "button",
-    { class: "btn", type: "button", onclick: () => handleImportText(pasteInput.value) },
+    {
+      class: "btn",
+      type: "button",
+      onclick: () => importFlow.handleText(pasteInput.value),
+    },
     "解析粘贴内容",
   );
 
@@ -623,8 +442,219 @@ function renderBackup(store: AppStore): HTMLElement {
       fileButton,
       labeled("粘贴备份 JSON", pasteInput),
       pasteButton,
-      importError,
-      importPreview,
+      importFlow.errorEl,
+      importFlow.previewEl,
+    ),
+  );
+  return card;
+}
+
+function renderGist(store: AppStore): HTMLElement {
+  const card = el("div", { class: "card" });
+  const importFlow = createImportFlow(store);
+  const enabledInput = el("input", {
+    type: "checkbox",
+    checked: store.gistSettings.enabled,
+  }) as HTMLInputElement;
+  const tokenInput = el("input", {
+    class: "input",
+    type: "password",
+    autocomplete: "off",
+    spellcheck: "false",
+    placeholder: "GitHub PAT（需要 gist 权限）",
+    value: store.gistSettings.token ?? "",
+  }) as HTMLInputElement;
+  const gistIdInput = el("input", {
+    class: "input",
+    type: "text",
+    autocomplete: "off",
+    spellcheck: "false",
+    placeholder: "可留空，首次备份时自动创建私有 Gist",
+    value: store.gistSettings.gistId ?? "",
+  }) as HTMLInputElement;
+  const feedback = el("div", { class: "field-hint" });
+  const errorBox = el("div", { class: "form-error hidden" });
+  const statusBox = el("div", { class: "gist-status" });
+  const restoreFeedback = el("div", { class: "field-hint" });
+
+  function showError(message: string): void {
+    errorBox.textContent = message;
+    errorBox.classList.remove("hidden");
+  }
+
+  function clearError(): void {
+    errorBox.textContent = "";
+    errorBox.classList.add("hidden");
+  }
+
+  function readForm(): GistSettings {
+    return {
+      enabled: enabledInput.checked,
+      token: tokenInput.value,
+      gistId: gistIdInput.value,
+    };
+  }
+
+  function renderStatus(): void {
+    clear(statusBox);
+    statusBox.append(
+      el(
+        "div",
+        { class: "field-hint" },
+        `最后成功时间：${
+          store.lastGistBackupAt !== null
+            ? formatDateTime(store.lastGistBackupAt)
+            : "从未成功备份"
+        }`,
+      ),
+    );
+    if (store.gistBusy) {
+      statusBox.append(
+        el("div", { class: "field-hint" }, "正在推送到 Gist…"),
+      );
+    }
+    if (store.lastGistError) {
+      statusBox.append(
+        el(
+          "div",
+          { class: "form-error" },
+          `最近失败原因：${store.lastGistError}`,
+        ),
+      );
+    }
+    if (store.gistSettings.gistId && !gistIdInput.value) {
+      gistIdInput.value = store.gistSettings.gistId;
+    }
+  }
+
+  const unsubscribe = store.subscribe((scope) => {
+    if (!card.isConnected) {
+      unsubscribe();
+      return;
+    }
+    if (scope !== "gist") return;
+    renderStatus();
+  });
+
+  async function saveConfig(): Promise<void> {
+    clearError();
+    try {
+      await store.saveGistSettings(readForm());
+      tokenInput.value = store.gistSettings.token ?? "";
+      gistIdInput.value = store.gistSettings.gistId ?? "";
+      feedback.textContent = "Gist 设置已保存（token 仅存本机）";
+    } catch (error) {
+      showError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function backupNow(): Promise<void> {
+    clearError();
+    feedback.textContent = "";
+    try {
+      await store.saveGistSettings(readForm());
+    } catch (error) {
+      showError(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    if (!store.gistSettings.token) {
+      showError("请先填写 GitHub PAT");
+      return;
+    }
+    backupButton.disabled = true;
+    feedback.textContent = "正在推送到 Gist…";
+    try {
+      const ok = await store.backupToGistNow();
+      if (ok) {
+        feedback.textContent = "已推送到 Gist";
+        if (store.gistSettings.gistId) {
+          gistIdInput.value = store.gistSettings.gistId;
+        }
+      } else {
+        feedback.textContent = "";
+        renderStatus();
+      }
+    } finally {
+      backupButton.disabled = false;
+    }
+  }
+
+  async function restoreFromGist(): Promise<void> {
+    clearError();
+    restoreFeedback.textContent = "";
+    importFlow.clearError();
+    try {
+      await store.saveGistSettings(readForm());
+    } catch (error) {
+      showError(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    restoreButton.disabled = true;
+    restoreFeedback.textContent = "正在从 Gist 读取…";
+    try {
+      const text = await store.fetchGistBackup();
+      importFlow.handleText(text);
+      restoreFeedback.textContent = "已读取 Gist 备份，请在下方确认恢复。";
+    } catch (error) {
+      importFlow.showError(error);
+      restoreFeedback.textContent = "";
+    } finally {
+      restoreButton.disabled = false;
+    }
+  }
+
+  const saveButton = el(
+    "button",
+    { class: "btn", type: "button", onclick: () => void saveConfig() },
+    "保存设置",
+  );
+  const backupButton = el(
+    "button",
+    { class: "btn btn-primary", type: "button", onclick: () => void backupNow() },
+    "立即备份",
+  );
+  const restoreButton = el(
+    "button",
+    { class: "btn", type: "button", onclick: () => void restoreFromGist() },
+    "从 Gist 读取并恢复",
+  );
+
+  renderStatus();
+  card.append(
+    el("h2", { class: "section-title" }, "GitHub Gist 自动备份（可选）"),
+    el(
+      "div",
+      { class: "field-hint" },
+      "填写 GitHub Personal Access Token（仅需 gist 权限）后，把同一份备份 JSON 推送到私有 Gist。数据变更后 60 秒自动推送；token 只存本地，不进入导出文件、日志或错误提示。",
+    ),
+    labeled(
+      "启用自动备份",
+      enabledInput,
+      "未启用时仍可用「立即备份」手动推送。",
+    ),
+    labeled("GitHub PAT（需要 gist 权限）", tokenInput),
+    labeled(
+      "Gist ID（可选）",
+      gistIdInput,
+      "留空时首次备份会自动创建私有 Gist，并把新 ID 保存在本机。",
+    ),
+    el("div", { class: "form-actions" }, saveButton, backupButton),
+    feedback,
+    errorBox,
+    statusBox,
+    el(
+      "div",
+      { class: "backup-block" },
+      el("div", { class: "field-label" }, "从 Gist 恢复"),
+      el(
+        "div",
+        { class: "field-hint" },
+        "读取 Gist 中的 stock-app-backup.json，复用本地导入的校验、摘要与确认流程；确认后整体替换本机全部数据。",
+      ),
+      el("div", { class: "form-actions" }, restoreButton),
+      restoreFeedback,
+      importFlow.errorEl,
+      importFlow.previewEl,
     ),
   );
   return card;

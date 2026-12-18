@@ -1,6 +1,7 @@
 import type {
   AppData,
   FeePreset,
+  GistSettings,
   Instrument,
   OpeningPosition,
   PollingSettings,
@@ -8,6 +9,7 @@ import type {
   WatchlistItem,
 } from "../domain/types";
 import { DEFAULT_FEE_PARAMS, DEFAULT_POLLING } from "../domain/types";
+import { GIST_SETTINGS_KEY, normalizeGistSettings } from "../domain/gist";
 import {
   clearStore,
   deleteOne,
@@ -131,6 +133,23 @@ export async function savePolling(
   polling: PollingSettings,
 ): Promise<void> {
   await putOne(db, "settings", { key: POLLING_KEY, value: polling });
+}
+
+export async function loadGistSettings(
+  db: IDBDatabase,
+): Promise<GistSettings> {
+  const row = await getOne<SettingsRow>(db, "settings", GIST_SETTINGS_KEY);
+  return normalizeGistSettings(row?.value);
+}
+
+export async function saveGistSettings(
+  db: IDBDatabase,
+  settings: GistSettings,
+): Promise<void> {
+  await putOne(db, "settings", {
+    key: GIST_SETTINGS_KEY,
+    value: normalizeGistSettings(settings),
+  });
 }
 
 export async function loadMetaValue<T>(

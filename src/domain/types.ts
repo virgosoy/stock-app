@@ -66,6 +66,16 @@ export interface PollingSettings {
   intervalMs: number;
 }
 
+export interface GistSettings {
+  enabled: boolean;
+  token?: string;
+  gistId?: string;
+}
+
+export const DEFAULT_GIST_SETTINGS: GistSettings = {
+  enabled: false,
+};
+
 export interface AppData {
   trades: Trade[];
   openingPositions: OpeningPosition[];
