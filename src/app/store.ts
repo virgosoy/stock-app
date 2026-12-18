@@ -21,6 +21,7 @@ import { canManualRefresh, normalizePolling } from "../domain/polling";
 import type { PollingState, PollingStatus } from "../quotes/poller";
 import { createDefaultQuoteService, type QuoteService } from "../quotes/service";
 import { GistBackupScheduler } from "../gist/auto-backup";
+import { DebouncedScheduler } from "../domain/scheduler";
 import {
   createDefaultGistClient,
   GistClient,
@@ -38,18 +39,32 @@ import {
 } from "../tencent/client";
 import type { TableValidationResult } from "../tencent/schema";
 import { TENCENT_TABLES } from "../tencent/schema";
-import { tencentError } from "../tencent/errors";
+import { classifyTencentError, tencentError } from "../tencent/errors";
 import {
+  TENCENT_PENDING_DELETES_KEY,
+  fetchMirrorSnapshot,
+  normalizePendingDeletes,
+  pendingDeleteKey,
+  pushMirror,
+  type MirrorSnapshot,
+  type PendingMirrorDelete,
+} from "../tencent/sync";
+import {
+  deleteMirrorId,
   deleteTradeRecord,
+  getMirrorId,
   loadAppData,
   loadGistSettings,
   loadInstruments,
   loadMetaValue,
+  loadMirrorIds,
   loadTencentSettings,
   replaceAllData,
+  replaceMirrorData,
   saveFeePresets,
   saveGistSettings as persistGistSettings,
   saveMetaValue,
+  saveMirrorId,
   saveOpening,
   savePolling,
   saveTencentSettings as persistTencentSettings,
@@ -90,11 +105,17 @@ export class AppStore {
   lastGistError = "";
   gistBusy = false;
   tencentSettings: TencentSettings = { ...DEFAULT_TENCENT_SETTINGS };
+  lastTencentSyncAt: number | null = null;
+  lastTencentError = "";
+  tencentBusy = false;
+  lastTencentSyncCounts: { trades: number; openings: number; deleted: number } | null = null;
+  private tencentPendingDeletes: PendingMirrorDelete[] = [];
   private lastManualRefreshAt: number | null = null;
   private quoteInFlight: Promise<boolean> | null = null;
   private quoteService: QuoteService | null = null;
   private gistClient: GistClient | null = null;
   private gistScheduler: GistBackupScheduler | null = null;
+  private tencentScheduler: DebouncedScheduler<TencentSettings> | null = null;
   private tencentClient: TencentDocsClient | null = null;
   private tencentClientToken = "";
   private instrumentMap = new Map<string, Instrument>();
@@ -120,8 +141,27 @@ export class AppStore {
     });
     this.gistScheduler.start();
     this.tencentSettings = await loadTencentSettings(this.db);
+    this.lastTencentSyncAt =
+      (await loadMetaValue<number>(this.db, "lastSyncAt")) ?? null;
+    this.lastTencentError =
+      (await loadMetaValue<string>(this.db, "lastTencentError")) ?? "";
+    this.tencentPendingDeletes = normalizePendingDeletes(
+      await loadMetaValue<unknown>(this.db, TENCENT_PENDING_DELETES_KEY),
+    );
+    this.tencentScheduler = new DebouncedScheduler<TencentSettings>({
+      env: {
+        setTimeout: (callback, ms) => window.setTimeout(callback, ms),
+        clearTimeout: (handle) => window.clearTimeout(handle as number),
+      },
+      getSettings: () => this.tencentSettings,
+      runBackup: () => this.pushTencentSync(),
+    });
+    this.tencentScheduler.start();
     this.subscribe((scope) => {
-      if (scope === "data") this.gistScheduler?.onDataChange();
+      if (scope === "data") {
+        this.gistScheduler?.onDataChange();
+        this.tencentScheduler?.onDataChange();
+      }
     });
     this.quoteService = createDefaultQuoteService();
     this.legacyCharsetUnsupported =
@@ -300,41 +340,81 @@ export class AppStore {
     return isBackfilled(trade, this.getOpeningFor(trade.instrumentId));
   }
 
+  private withMirrorPending<T extends { syncState: Trade["syncState"] }>(
+    entity: T,
+  ): T {
+    if (!this.tencentSettings.enabled) return entity;
+    return { ...entity, syncState: "pending" };
+  }
+
   async addTrade(trade: Trade): Promise<void> {
-    this.data.trades.push(trade);
-    await saveTrade(this.db, trade);
+    const next = this.withMirrorPending(trade);
+    this.data.trades.push(next);
+    await saveTrade(this.db, next);
     this.emit();
   }
 
   async updateTrade(trade: Trade): Promise<void> {
-    const index = this.data.trades.findIndex((item) => item.id === trade.id);
-    if (index >= 0) this.data.trades[index] = trade;
-    else this.data.trades.push(trade);
-    await saveTrade(this.db, trade);
+    const next = this.withMirrorPending(trade);
+    const index = this.data.trades.findIndex((item) => item.id === next.id);
+    if (index >= 0) this.data.trades[index] = next;
+    else this.data.trades.push(next);
+    await saveTrade(this.db, next);
     this.emit();
   }
 
+  private async queueMirrorDeletion(
+    entityType: PendingMirrorDelete["entityType"],
+    entityId: string,
+  ): Promise<void> {
+    const remoteRecordId = await getMirrorId(this.db, entityId);
+    if (!this.tencentSettings.enabled && !remoteRecordId) return;
+    if (
+      this.tencentPendingDeletes.some(
+        (item) => item.entityType === entityType && item.entityId === entityId,
+      )
+    ) {
+      return;
+    }
+    this.tencentPendingDeletes = [
+      ...this.tencentPendingDeletes,
+      { entityType, entityId },
+    ];
+    await saveMetaValue(
+      this.db,
+      TENCENT_PENDING_DELETES_KEY,
+      this.tencentPendingDeletes,
+    );
+  }
+
   async deleteTrade(id: string): Promise<void> {
+    const existing = this.data.trades.find((trade) => trade.id === id);
     this.data.trades = this.data.trades.filter((trade) => trade.id !== id);
     await deleteTradeRecord(this.db, id);
+    if (existing) await this.queueMirrorDeletion("trade", id);
     this.emit();
   }
 
   async upsertOpening(opening: OpeningPosition): Promise<void> {
+    const next = this.withMirrorPending(opening);
     const index = this.data.openingPositions.findIndex(
-      (item) => item.id === opening.id,
+      (item) => item.id === next.id,
     );
-    if (index >= 0) this.data.openingPositions[index] = opening;
-    else this.data.openingPositions.push(opening);
-    await saveOpening(this.db, opening);
+    if (index >= 0) this.data.openingPositions[index] = next;
+    else this.data.openingPositions.push(next);
+    await saveOpening(this.db, next);
     this.emit();
   }
 
   async removeOpening(id: string): Promise<void> {
+    const existing = this.data.openingPositions.find(
+      (opening) => opening.id === id,
+    );
     this.data.openingPositions = this.data.openingPositions.filter(
       (opening) => opening.id !== id,
     );
     await deleteOpeningRecord(this.db, id);
+    if (existing) await this.queueMirrorDeletion("opening", id);
     this.emit();
   }
 
@@ -489,8 +569,245 @@ export class AppStore {
     if (normalized.enabled && !normalized.token) {
       throw new Error("启用腾讯文档镜像需要填写 MCP token");
     }
+    const wasEnabled = this.tencentSettings.enabled;
     this.tencentSettings = normalized;
     await persistTencentSettings(this.db, normalized);
+    if (normalized.enabled && !wasEnabled) {
+      await this.markAllMirrorPending();
+      this.tencentScheduler?.onDataChange();
+    } else {
+      this.tencentScheduler?.onSettingsChange();
+    }
+    this.emit("tencent");
+  }
+
+  private async markAllMirrorPending(): Promise<void> {
+    for (const id of this.data.trades.map((trade) => trade.id)) {
+      const index = this.data.trades.findIndex((trade) => trade.id === id);
+      if (index < 0) continue;
+      const trade = this.data.trades[index];
+      if (trade.syncState === "pending") continue;
+      const next: Trade = { ...trade, syncState: "pending" };
+      this.data.trades[index] = next;
+      await saveTrade(this.db, next);
+    }
+    for (const id of this.data.openingPositions.map((opening) => opening.id)) {
+      const index = this.data.openingPositions.findIndex(
+        (opening) => opening.id === id,
+      );
+      if (index < 0) continue;
+      const opening = this.data.openingPositions[index];
+      if (opening.syncState === "pending") continue;
+      const next: OpeningPosition = { ...opening, syncState: "pending" };
+      this.data.openingPositions[index] = next;
+      await saveOpening(this.db, next);
+    }
+  }
+
+  tencentPendingCounts(): { trades: number; openings: number; deletes: number } {
+    return {
+      trades: this.data.trades.filter((trade) => trade.syncState === "pending").length,
+      openings: this.data.openingPositions.filter(
+        (opening) => opening.syncState === "pending",
+      ).length,
+      deletes: this.tencentPendingDeletes.length,
+    };
+  }
+
+  async syncTencentNow(): Promise<boolean> {
+    if (this.tencentScheduler) await this.tencentScheduler.backupNow();
+    else await this.pushTencentSync();
+    return this.lastTencentError === "";
+  }
+
+  private async pushTencentSync(): Promise<boolean> {
+    if (this.tencentBusy) return false;
+    const token = this.tencentSettings.token?.trim() ?? "";
+    const pendingTrades = this.data.trades.filter(
+      (trade) => trade.syncState === "pending",
+    );
+    const pendingOpenings = this.data.openingPositions.filter(
+      (opening) => opening.syncState === "pending",
+    );
+    const deletions = [...this.tencentPendingDeletes];
+    if (
+      pendingTrades.length === 0 &&
+      pendingOpenings.length === 0 &&
+      deletions.length === 0
+    ) {
+      this.lastTencentError = "";
+      this.lastTencentSyncCounts = { trades: 0, openings: 0, deleted: 0 };
+      this.emit("tencent");
+      return true;
+    }
+    this.tencentBusy = true;
+    this.emit("tencent");
+    const now = Date.now();
+    try {
+      if (!token) throw tencentError("config", "请先填写腾讯文档 MCP token");
+      const fileId = this.requireTencentField(
+        this.tencentSettings.fileId,
+        "腾讯文档文件 ID（fileId）",
+      );
+      const tradesSheetId = this.requireTencentField(
+        this.tencentSettings.tradesSheetId,
+        "stock_trades 表 ID",
+      );
+      const openingsSheetId = this.requireTencentField(
+        this.tencentSettings.openingsSheetId,
+        "stock_openings 表 ID",
+      );
+      const metaSheetId =
+        this.tencentSettings.metaSheetId?.trim() || undefined;
+      const outcome = await pushMirror(
+        this.getTencentClient(),
+        {
+          fileId,
+          tradesSheetId,
+          openingsSheetId,
+          metaSheetId,
+          pendingTrades,
+          pendingOpenings,
+          deletions,
+          mirrorIds: await loadMirrorIds(this.db),
+          now,
+        },
+        {
+          onMappingsAdded: async (mappings) => {
+            for (const mapping of mappings) {
+              await saveMirrorId(
+                this.db,
+                mapping.entityId,
+                mapping.remoteRecordId,
+              );
+            }
+          },
+        },
+      );
+      for (const entityId of outcome.removedMappingIds) {
+        await deleteMirrorId(this.db, entityId);
+      }
+      await this.markMirrorSynced(
+        pendingTrades.map((trade) => ({ id: trade.id, updatedAt: trade.updatedAt })),
+        "trades",
+      );
+      await this.markMirrorSynced(
+        pendingOpenings.map((opening) => ({
+          id: opening.id,
+          updatedAt: opening.updatedAt,
+        })),
+        "openings",
+      );
+      const resolvedKeys = new Set(
+        outcome.resolvedDeletions.map((deletion) => pendingDeleteKey(deletion)),
+      );
+      this.tencentPendingDeletes = this.tencentPendingDeletes.filter(
+        (deletion) => !resolvedKeys.has(pendingDeleteKey(deletion)),
+      );
+      this.lastTencentSyncAt = now;
+      this.lastTencentError = "";
+      this.lastTencentSyncCounts = outcome.counts;
+      await Promise.all([
+        saveMetaValue(
+          this.db,
+          TENCENT_PENDING_DELETES_KEY,
+          this.tencentPendingDeletes,
+        ),
+        saveMetaValue(this.db, "lastSyncAt", now),
+        saveMetaValue(this.db, "lastTencentError", ""),
+      ]);
+      return true;
+    } catch (error) {
+      const mapped = classifyTencentError(error, token);
+      this.lastTencentError = mapped.message;
+      try {
+        await saveMetaValue(this.db, "lastTencentError", mapped.message);
+      } catch {
+        // 本地存储失败不影响后续使用。
+      }
+      return false;
+    } finally {
+      this.tencentBusy = false;
+      this.emit("tencent");
+    }
+  }
+
+  private async markMirrorSynced(
+    targets: Array<{ id: string; updatedAt: number }>,
+    kind: "trades" | "openings",
+  ): Promise<void> {
+    for (const target of targets) {
+      if (kind === "trades") {
+        const index = this.data.trades.findIndex(
+          (trade) => trade.id === target.id,
+        );
+        if (index < 0) continue;
+        const current = this.data.trades[index];
+        if (
+          current.syncState !== "pending" ||
+          current.updatedAt !== target.updatedAt
+        ) {
+          continue;
+        }
+        const synced: Trade = { ...current, syncState: "synced" };
+        this.data.trades[index] = synced;
+        await saveTrade(this.db, synced);
+        continue;
+      }
+      const index = this.data.openingPositions.findIndex(
+        (opening) => opening.id === target.id,
+      );
+      if (index < 0) continue;
+      const current = this.data.openingPositions[index];
+      if (
+        current.syncState !== "pending" ||
+        current.updatedAt !== target.updatedAt
+      ) {
+        continue;
+      }
+      const synced: OpeningPosition = { ...current, syncState: "synced" };
+      this.data.openingPositions[index] = synced;
+      await saveOpening(this.db, synced);
+    }
+  }
+
+  async loadTencentMirrorSnapshot(): Promise<MirrorSnapshot> {
+    const fileId = this.requireTencentField(
+      this.tencentSettings.fileId,
+      "腾讯文档文件 ID（fileId）",
+    );
+    const tradesSheetId = this.requireTencentField(
+      this.tencentSettings.tradesSheetId,
+      "stock_trades 表 ID",
+    );
+    const openingsSheetId = this.requireTencentField(
+      this.tencentSettings.openingsSheetId,
+      "stock_openings 表 ID",
+    );
+    return fetchMirrorSnapshot(this.getTencentClient(), {
+      fileId,
+      tradesSheetId,
+      openingsSheetId,
+      instruments: this.instruments,
+    });
+  }
+
+  async applyTencentMirrorSnapshot(snapshot: MirrorSnapshot): Promise<void> {
+    await replaceMirrorData(
+      this.db,
+      snapshot.trades,
+      snapshot.openingPositions,
+      snapshot.mappings,
+    );
+    this.data.trades = snapshot.trades;
+    this.data.openingPositions = snapshot.openingPositions;
+    this.tencentPendingDeletes = [];
+    this.lastTencentError = "";
+    await Promise.all([
+      saveMetaValue(this.db, TENCENT_PENDING_DELETES_KEY, []),
+      saveMetaValue(this.db, "lastTencentError", ""),
+    ]);
+    this.emit("data");
     this.emit("tencent");
   }
 
@@ -589,6 +906,11 @@ export class AppStore {
     this.tencentSettings = { ...DEFAULT_TENCENT_SETTINGS };
     this.tencentClient = null;
     this.tencentClientToken = "";
+    this.tencentPendingDeletes = [];
+    this.lastTencentSyncAt = null;
+    this.lastTencentError = "";
+    this.lastTencentSyncCounts = null;
+    this.tencentScheduler?.onSettingsChange();
     this.emit("tencent");
     this.emit("data");
   }
@@ -603,6 +925,9 @@ export class AppStore {
         commissionPpm: preset.commissionPpm,
         stampDutyPpm: preset.stampDutyPpm,
         updatedAt: Date.now(),
+        ...(this.tencentSettings.enabled
+          ? { syncState: "pending" as const }
+          : {}),
       };
     });
     this.data.trades = updated;

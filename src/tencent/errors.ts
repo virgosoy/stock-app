@@ -15,7 +15,8 @@ export type TencentErrorKind =
   | "tool"
   | "invalid-response"
   | "schema"
-  | "probe-mismatch";
+  | "probe-mismatch"
+  | "mirror-data";
 
 export interface TencentErrorDetails {
   status?: number;
@@ -85,6 +86,8 @@ export function tencentErrorMessage(
       return `腾讯文档表字段不符合要求${detail ? `：${detail}` : ""}`;
     case "probe-mismatch":
       return `探针读回不一致${detail ? `：${detail}` : ""}`;
+    case "mirror-data":
+      return `腾讯文档镜像数据校验失败${detail ? `：${detail}` : ""}`;
   }
 }
 

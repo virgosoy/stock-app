@@ -24,6 +24,7 @@ import { readFileAsText, shareBackup } from "../ui/backup-transfer";
 import { backupFilename, createImportFlow } from "../ui/backup-import";
 import type { TencentSettings } from "../../domain/types";
 import type { TencentTableRole } from "../../tencent/client";
+import type { MirrorSnapshot } from "../../tencent/sync";
 import { TENCENT_TABLES, type TableValidationResult } from "../../tencent/schema";
 import { redactSecret } from "../../tencent/errors";
 
@@ -988,6 +989,271 @@ function renderTencent(store: AppStore): HTMLElement {
     });
   }
 
+  const syncStatus = el("div", { class: "tencent-sync-status" });
+  const restoreBox = el("div");
+
+  function renderSyncStatus(): void {
+    clear(syncStatus);
+    const counts = store.tencentPendingCounts();
+    syncStatus.append(
+      el(
+        "div",
+        { class: "field-hint" },
+        `最后同步时间：${
+          store.lastTencentSyncAt !== null
+            ? formatDateTime(store.lastTencentSyncAt)
+            : "从未同步"
+        }`,
+      ),
+      el(
+        "div",
+        { class: "field-hint" },
+        `待同步：交易 ${counts.trades} 笔 · 期初持仓 ${counts.openings} 条 · 待软删除 ${counts.deletes} 条`,
+      ),
+    );
+    if (store.tencentBusy) {
+      syncStatus.append(el("div", { class: "field-hint" }, "正在同步到腾讯文档…"));
+    } else if (store.lastTencentSyncCounts) {
+      const last = store.lastTencentSyncCounts;
+      syncStatus.append(
+        el(
+          "div",
+          { class: "field-hint" },
+          `最近一次同步：交易 ${last.trades} 笔 · 期初持仓 ${last.openings} 条 · 软删除 ${last.deleted} 条`,
+        ),
+      );
+    }
+    if (store.lastTencentError) {
+      syncStatus.append(
+        el(
+          "div",
+          { class: "form-error" },
+          `最近失败原因：${store.lastTencentError}`,
+        ),
+      );
+    }
+  }
+  renderSyncStatus();
+  const unsubscribeSync = store.subscribe((scope) => {
+    if (!card.isConnected) {
+      unsubscribeSync();
+      return;
+    }
+    if (scope !== "tencent") return;
+    renderSyncStatus();
+  });
+
+  async function syncNow(): Promise<void> {
+    await runAction(async () => {
+      feedback.textContent = "正在同步到腾讯文档…";
+      const ok = await store.syncTencentNow();
+      renderSyncStatus();
+      if (!ok) {
+        feedback.textContent = "";
+        throw new Error(store.lastTencentError || "同步失败");
+      }
+      const counts = store.lastTencentSyncCounts;
+      const work = counts ? counts.trades + counts.openings + counts.deleted : 0;
+      feedback.textContent =
+        counts && work > 0
+          ? `同步完成：交易 ${counts.trades} 笔 · 期初持仓 ${counts.openings} 条 · 软删除 ${counts.deleted} 条`
+          : "同步完成：没有待同步的变更";
+    });
+  }
+
+  function renderRestorePreview(snapshot: MirrorSnapshot): void {
+    clear(restoreBox);
+    const earliest = snapshot.trades.reduce<number | null>(
+      (min, trade) => (min === null || trade.tradedAt < min ? trade.tradedAt : min),
+      null,
+    );
+    const latest = snapshot.trades.reduce<number | null>(
+      (max, trade) => (max === null || trade.tradedAt > max ? trade.tradedAt : max),
+      null,
+    );
+    const dateRange =
+      earliest !== null && latest !== null
+        ? `${formatDateTime(earliest)} – ${formatDateTime(latest)}`
+        : "无交易";
+
+    const backupAt = Date.now();
+    const backupJson = buildBackupJson(store.data, store.instruments, backupAt);
+    const backupFeedback = el("div", { class: "field-hint" });
+    const backupFallback = el("div");
+    const saveCurrentButton = el(
+      "button",
+      {
+        class: "btn btn-small",
+        type: "button",
+        onclick: async () => {
+          const outcome = await shareBackup(
+            backupJson,
+            backupFilename(backupAt),
+            backupFeedback,
+            backupFallback,
+          );
+          if (outcome !== "cancelled") {
+            await store.markBackupDone(backupAt);
+          }
+        },
+      },
+      "复制/分享当前数据备份",
+    );
+
+    const warningBanner =
+      snapshot.warningTotal > 0
+        ? el(
+            "div",
+            { class: "banner banner-warn" },
+            el(
+              "div",
+              {},
+              `价格精度警告 ${snapshot.warningTotal} 条（不阻塞恢复${
+                snapshot.warningTotal > snapshot.warnings.length
+                  ? `，仅列出前 ${snapshot.warnings.length} 条`
+                  : ""
+              }）：`,
+            ),
+            ...snapshot.warnings.map((warning) =>
+              el("div", { class: "banner-detail" }, warning),
+            ),
+          )
+        : null;
+
+    const restoreError = el("div", { class: "form-error hidden" });
+    const confirmButton = el(
+      "button",
+      {
+        class: "btn btn-danger",
+        type: "button",
+        onclick: async () => {
+          confirmButton.disabled = true;
+          restoreError.classList.add("hidden");
+          try {
+            await store.applyTencentMirrorSnapshot(snapshot);
+            location.reload();
+          } catch (error) {
+            confirmButton.disabled = false;
+            restoreError.textContent = `恢复失败：${
+              error instanceof Error ? error.message : String(error)
+            }`;
+            restoreError.classList.remove("hidden");
+          }
+        },
+      },
+      "确认从镜像恢复",
+    );
+    const cancelButton = el(
+      "button",
+      {
+        class: "btn",
+        type: "button",
+        onclick: () => {
+          confirmPanel.classList.add("hidden");
+          startButton.disabled = false;
+        },
+      },
+      "取消",
+    );
+    const confirmPanel = el(
+      "div",
+      { class: "backup-confirm hidden" },
+      el(
+        "div",
+        {},
+        "将用镜像中的数据整体替换本机全部交易与期初持仓（自选、费用预设、轮询与腾讯文档配置保留）。镜像中被软删除的行不会恢复。文档内手改不会被导回；恢复后这些记录来自镜像当前内容。此操作不可撤销。",
+      ),
+      restoreError,
+      el("div", { class: "form-actions" }, confirmButton, cancelButton),
+    );
+    const startButton = el(
+      "button",
+      {
+        class: "btn btn-primary",
+        type: "button",
+        onclick: () => {
+          confirmPanel.classList.remove("hidden");
+          startButton.disabled = true;
+          confirmPanel.scrollIntoView({ block: "nearest" });
+        },
+      },
+      "下一步：确认恢复",
+    );
+
+    restoreBox.append(
+      el(
+        "div",
+        { class: "backup-preview" },
+        el("h3", { class: "section-title" }, "镜像恢复摘要"),
+        el(
+          "div",
+          { class: "kv-grid" },
+          el(
+            "div",
+            { class: "kv" },
+            el("div", { class: "kv-label" }, "交易"),
+            el("div", { class: "kv-value" }, `${snapshot.trades.length} 笔`),
+          ),
+          el(
+            "div",
+            { class: "kv" },
+            el("div", { class: "kv-label" }, "期初持仓"),
+            el(
+              "div",
+              { class: "kv-value" },
+              `${snapshot.openingPositions.length} 条`,
+            ),
+          ),
+          el(
+            "div",
+            { class: "kv" },
+            el("div", { class: "kv-label" }, "交易日期范围"),
+            el("div", { class: "kv-value" }, dateRange),
+          ),
+          el(
+            "div",
+            { class: "kv" },
+            el("div", { class: "kv-label" }, "读取时间"),
+            el("div", { class: "kv-value" }, formatDateTime(snapshot.fetchedAt)),
+          ),
+        ),
+      ),
+      ...(warningBanner ? [warningBanner] : []),
+      el(
+        "div",
+        { class: "backup-pre" },
+        el("div", { class: "field-label" }, "先保存当前数据（预恢复备份）"),
+        el(
+          "div",
+          { class: "field-hint" },
+          "替换前已准备当前数据的预恢复备份，请点击下方按钮复制或分享保存，以便需要时回滚。",
+        ),
+        el("div", { class: "form-actions" }, saveCurrentButton),
+        backupFeedback,
+        backupFallback,
+      ),
+      el("div", { class: "form-actions" }, startButton),
+      confirmPanel,
+    );
+  }
+
+  async function restoreFromMirror(): Promise<void> {
+    clear(restoreBox);
+    await runAction(async () => {
+      feedback.textContent = "正在分页读取镜像数据…";
+      const snapshot = await store.loadTencentMirrorSnapshot();
+      renderSyncStatus();
+      feedback.textContent = `已读取镜像：交易 ${snapshot.trades.length} 笔，期初持仓 ${snapshot.openingPositions.length} 条`;
+      renderRestorePreview(snapshot);
+    });
+  }
+
+  const restoreButton = el(
+    "button",
+    { class: "btn", type: "button", onclick: () => void restoreFromMirror() },
+    "从镜像恢复",
+  );
+
   const saveButton = el(
     "button",
     { class: "btn", type: "button", onclick: () => void saveConfig() },
@@ -1013,7 +1279,20 @@ function renderTencent(store: AppStore): HTMLElement {
     { class: "btn", type: "button", onclick: () => void runProbe() },
     "探针验证",
   );
-  actionButtons.push(saveButton, testButton, discoverButton, validateButton, probeButton);
+  const syncNowButton = el(
+    "button",
+    { class: "btn btn-primary", type: "button", onclick: () => void syncNow() },
+    "立即同步",
+  );
+  actionButtons.push(
+    saveButton,
+    testButton,
+    discoverButton,
+    validateButton,
+    probeButton,
+    syncNowButton,
+    restoreButton,
+  );
 
   const tableSpecSummary = [
     TENCENT_TABLES.trades,
@@ -1067,14 +1346,18 @@ function renderTencent(store: AppStore): HTMLElement {
       discoverButton,
       validateButton,
       probeButton,
+      syncNowButton,
+      restoreButton,
     ),
     feedback,
     errorBox,
     resultBox,
+    syncStatus,
+    restoreBox,
     el(
       "p",
       { class: "muted small" },
-      "单向只读：文档内手改不会被导回，下次同步会覆盖。首次使用建议依次执行：测试连接 → 发现 / 创建三张表 → 校验字段 → 探针验证（写入 price 4.067、min_commission 5.00、commission_ppm 250 并读回比对）。",
+      "单向只读：文档内手改不会被导回，下一次同步会覆盖对应行（按记录 ID 更新，不产生重复行）；删除只做软删除（deleted = true），不物理删除。金额列为原生人民币，费率以 ppm 数字列为权威；计算列只用于展示，恢复时按原始字段重算。数据变更后 60 秒自动同步，也可点「立即同步」。首次使用建议依次执行：测试连接 → 发现 / 创建三张表 → 校验字段 → 探针验证 → 立即同步。",
     ),
   );
   return card;

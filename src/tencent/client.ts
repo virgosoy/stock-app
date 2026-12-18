@@ -9,6 +9,7 @@ import {
   PROBE_TRADE_ID,
   TENCENT_TABLES,
   asRecord,
+  buildFieldValueEntry,
   buildProbeFieldValues,
   normalizeRemoteField,
   numericValue,
@@ -19,6 +20,7 @@ import {
   type TableValidationResult,
   type TencentTableSpec,
 } from "./schema";
+import type { MirrorFieldValues, TencentRemoteRecord } from "./mirror";
 import {
   createDefaultMcpTransport,
   type McpTransport,
@@ -28,7 +30,9 @@ import { TENCENT_MCP_ENDPOINT } from "../domain/tencent";
 const DEFAULT_CLIENT_INFO = { name: "stock-app", version: "0.1.0" } as const;
 const LIST_FIELDS_PAGE_SIZE = 100;
 const LIST_RECORDS_PAGE_SIZE = 100;
+const RECORD_BATCH_SIZE = 100;
 const MAX_PAGES = 50;
+const MAX_RECORD_PAGES = 1000;
 
 type ToolKey =
   | "list_tables"
@@ -78,6 +82,16 @@ export interface TencentEnsureTablesResult {
   tables: Record<TencentTableRole, TencentTableInfo>;
   created: string[];
   fields: Record<TencentTableRole, TableValidationResult>;
+}
+
+export interface TencentSheetRecords {
+  fields: RemoteField[];
+  records: TencentRemoteRecord[];
+}
+
+export interface TencentRecordUpdate {
+  recordId: string;
+  fieldValues: MirrorFieldValues;
 }
 
 export interface TencentProbeResult {
@@ -230,6 +244,155 @@ export class TencentDocsClient {
       offset = nextOffset;
     }
     return fields;
+  }
+
+  async listAllRecords(
+    fileId: string,
+    sheetId: string,
+  ): Promise<TencentSheetRecords> {
+    const id = this.requireFileId(fileId);
+    const sheet = this.requireSheetId(sheetId, "表");
+    const fields = await this.listFields(id, sheet);
+    const titleById = fieldTitleMap(fields);
+    const records: TencentRemoteRecord[] = [];
+    let offset = 0;
+    let completed = false;
+    for (let page = 0; page < MAX_RECORD_PAGES; page += 1) {
+      const payload = await this.callToolJson("list_records", {
+        file_id: id,
+        sheet_id: sheet,
+        offset,
+        limit: LIST_RECORDS_PAGE_SIZE,
+      });
+      const rawRecords = payload.records;
+      if (!Array.isArray(rawRecords)) {
+        throw tencentError("invalid-response", "list_records 缺少 records 数组");
+      }
+      for (const raw of rawRecords) {
+        const record = this.parseRecord(raw, titleById);
+        if (!record?.recordId) {
+          throw tencentError("invalid-response", "list_records 记录缺少 record_id");
+        }
+        records.push({ recordId: record.recordId, values: record.values });
+      }
+      if (rawRecords.length === 0) {
+        completed = true;
+        break;
+      }
+      const hasMore = payload.has_more === true || payload.hasMore === true;
+      const next = numericValue(payload.next);
+      const nextFromServer =
+        next !== null && next > offset ? next : null;
+      const fullPage = rawRecords.length >= LIST_RECORDS_PAGE_SIZE;
+      if (!hasMore && nextFromServer === null && !fullPage) {
+        completed = true;
+        break;
+      }
+      const nextOffset = nextFromServer ?? offset + rawRecords.length;
+      if (nextOffset <= offset) {
+        throw tencentError("invalid-response", "list_records 分页游标未前进");
+      }
+      offset = nextOffset;
+    }
+    if (!completed) {
+      throw tencentError(
+        "invalid-response",
+        `list_records 分页超过 ${MAX_RECORD_PAGES} 页上限`,
+      );
+    }
+    return { fields, records };
+  }
+
+  async addRecords(
+    fileId: string,
+    sheetId: string,
+    records: MirrorFieldValues[],
+  ): Promise<string[]> {
+    const id = this.requireFileId(fileId);
+    const sheet = this.requireSheetId(sheetId, "表");
+    const recordIds: string[] = [];
+    for (let start = 0; start < records.length; start += RECORD_BATCH_SIZE) {
+      const chunk = records.slice(start, start + RECORD_BATCH_SIZE);
+      const payload = await this.callToolJson("add_records", {
+        file_id: id,
+        sheet_id: sheet,
+        records: chunk.map((fieldValues) => ({ field_values: fieldValues })),
+      });
+      const returned = payload.records;
+      if (!Array.isArray(returned) || returned.length !== chunk.length) {
+        throw tencentError(
+          "invalid-response",
+          "add_records 返回记录数量不一致",
+        );
+      }
+      for (const raw of returned) {
+        const record = asRecord(raw);
+        const recordId = nonEmptyString(
+          record?.record_id ?? record?.recordId,
+        );
+        if (!recordId) {
+          throw tencentError("invalid-response", "add_records 未返回 record_id");
+        }
+        recordIds.push(recordId);
+      }
+    }
+    return recordIds;
+  }
+
+  async updateRecords(
+    fileId: string,
+    sheetId: string,
+    updates: TencentRecordUpdate[],
+  ): Promise<void> {
+    const id = this.requireFileId(fileId);
+    const sheet = this.requireSheetId(sheetId, "表");
+    for (let start = 0; start < updates.length; start += RECORD_BATCH_SIZE) {
+      const chunk = updates.slice(start, start + RECORD_BATCH_SIZE);
+      await this.callToolJson("update_records", {
+        file_id: id,
+        sheet_id: sheet,
+        records: chunk.map((update) => ({
+          record_id: update.recordId,
+          field_values: update.fieldValues,
+        })),
+      });
+    }
+  }
+
+  async upsertMetaRows(
+    fileId: string,
+    sheetId: string,
+    rows: Record<string, string>,
+  ): Promise<void> {
+    const id = this.requireFileId(fileId);
+    const sheet = this.requireSheetId(sheetId, "stock_meta 表");
+    const { records } = await this.listAllRecords(id, sheet);
+    const idsByKey = new Map<string, string[]>();
+    for (const record of records) {
+      const key = record.values.key;
+      if (typeof key !== "string" || key === "") continue;
+      const ids = idsByKey.get(key) ?? [];
+      ids.push(record.recordId);
+      idsByKey.set(key, ids);
+    }
+    const updates: TencentRecordUpdate[] = [];
+    const creates: MirrorFieldValues[] = [];
+    for (const [key, value] of Object.entries(rows)) {
+      const fieldValues = [
+        buildFieldValueEntry("key", "text", key),
+        buildFieldValueEntry("value", "text", value),
+      ];
+      const existing = idsByKey.get(key) ?? [];
+      if (existing.length > 0) {
+        for (const recordId of existing) {
+          updates.push({ recordId, fieldValues });
+        }
+      } else {
+        creates.push(fieldValues);
+      }
+    }
+    if (updates.length > 0) await this.updateRecords(id, sheet, updates);
+    if (creates.length > 0) await this.addRecords(id, sheet, creates);
   }
 
   async validateFields(

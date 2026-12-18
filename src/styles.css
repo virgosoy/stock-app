@@ -961,7 +961,8 @@ button.row:active {
   word-break: break-word;
 }
 
-.tencent-result {
+.tencent-result,
+.tencent-sync-status {
   margin-top: 8px;
 }
 

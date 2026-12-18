@@ -21,6 +21,7 @@ import {
   getAll,
   getOne,
   putOne,
+  type MirrorIdRow,
   type SettingsRow,
 } from "./db";
 
@@ -188,6 +189,62 @@ export async function saveMetaValue(
   value: unknown,
 ): Promise<void> {
   await putOne(db, "meta", { key, value });
+}
+
+export async function loadMirrorIds(
+  db: IDBDatabase,
+): Promise<Map<string, string>> {
+  const rows = await getAll<MirrorIdRow>(db, "mirrorIds");
+  return new Map(rows.map((row) => [row.entityId, row.remoteRecordId]));
+}
+
+export async function getMirrorId(
+  db: IDBDatabase,
+  entityId: string,
+): Promise<string | undefined> {
+  const row = await getOne<MirrorIdRow>(db, "mirrorIds", entityId);
+  return row?.remoteRecordId;
+}
+
+export async function saveMirrorId(
+  db: IDBDatabase,
+  entityId: string,
+  remoteRecordId: string,
+): Promise<void> {
+  await putOne(db, "mirrorIds", { entityId, remoteRecordId });
+}
+
+export async function deleteMirrorId(
+  db: IDBDatabase,
+  entityId: string,
+): Promise<void> {
+  await deleteOne(db, "mirrorIds", entityId);
+}
+
+/** 从镜像恢复：整体替换本地交易与期初持仓，并重建镜像记录 ID 映射。 */
+export async function replaceMirrorData(
+  db: IDBDatabase,
+  trades: Trade[],
+  openingPositions: OpeningPosition[],
+  mappings: Array<{ entityId: string; remoteRecordId: string }>,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(
+      ["trades", "openingPositions", "mirrorIds"],
+      "readwrite",
+    );
+    tx.objectStore("trades").clear();
+    tx.objectStore("openingPositions").clear();
+    tx.objectStore("mirrorIds").clear();
+    for (const trade of trades) tx.objectStore("trades").put(trade);
+    for (const opening of openingPositions) {
+      tx.objectStore("openingPositions").put(opening);
+    }
+    for (const mapping of mappings) tx.objectStore("mirrorIds").put(mapping);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("恢复镜像数据失败"));
+    tx.onabort = () => reject(tx.error ?? new Error("恢复镜像数据失败"));
+  });
 }
 
 export async function replaceAllData(

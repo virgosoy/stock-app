@@ -385,6 +385,230 @@ describe("TencentDocsClient tables and fields", () => {
   });
 });
 
+describe("TencentDocsClient records", () => {
+  it("pages through list_records, paginates with next, and resolves field ids to titles", async () => {
+    const server = new FakeMcpServer();
+    server.on("smartsheet.list_fields", () => ({
+      fields: [
+        { field_id: "fid-id", field_title: "trade_id", field_type: "text" },
+        { field_id: "fid-price", field_title: "price", field_type: "currency" },
+        { field_id: "fid-deleted", field_title: "deleted", field_type: "checkbox" },
+      ],
+      error: "",
+    }));
+    server.on("smartsheet.list_records", (args) => {
+      const offset = Number(args.offset ?? 0);
+      if (offset === 0) {
+        return {
+          records: [
+            {
+              record_id: "rec-1",
+              field_values: [
+                { field: "fid-id", text_value: { items: [{ text: "t1", type: "text" }] } },
+                { field: "fid-price", number_value: 4.067 },
+                { field: "fid-deleted", bool_value: true },
+              ],
+            },
+          ],
+          has_more: true,
+          next: 100,
+          error: "",
+        };
+      }
+      return {
+        records: [
+          {
+            record_id: "rec-2",
+            field_values: [
+              { field: "fid-id", text_value: { items: [{ text: "t2", type: "text" }] } },
+            ],
+          },
+        ],
+        has_more: false,
+        error: "",
+      };
+    });
+
+    const client = makeClient(server);
+    const result = await client.listAllRecords("file-1", "t-trades");
+    expect(result.records).toEqual([
+      {
+        recordId: "rec-1",
+        values: { trade_id: "t1", price: 4.067, deleted: true },
+      },
+      { recordId: "rec-2", values: { trade_id: "t2" } },
+    ]);
+    expect(result.fields.map((field) => field.title)).toEqual([
+      "trade_id",
+      "price",
+      "deleted",
+    ]);
+    const listCalls = server.calls.filter((call) => call.name === "smartsheet.list_records");
+    expect(listCalls).toHaveLength(2);
+    expect(listCalls[0].args).toEqual({
+      file_id: "file-1",
+      sheet_id: "t-trades",
+      offset: 0,
+      limit: 100,
+    });
+    expect(listCalls[1].args).toMatchObject({ offset: 100, limit: 100 });
+  });
+
+  it("adds records in batches and returns remote record ids in order", async () => {
+    const server = new FakeMcpServer();
+    let counter = 0;
+    const batches: unknown[] = [];
+    server.on("smartsheet.add_records", (args) => {
+      const records = args.records as Array<{ field_values: unknown }>;
+      batches.push(records);
+      return {
+        records: records.map(() => ({ record_id: `new-${++counter}` })),
+        error: "",
+      };
+    });
+    const client = makeClient(server);
+    const ids = await client.addRecords("file-1", "t-trades", [
+      [{ field: "trade_id", text_value: { items: [{ text: "a", type: "text" }] } }],
+      [{ field: "trade_id", text_value: { items: [{ text: "b", type: "text" }] } }],
+    ]);
+    expect(ids).toEqual(["new-1", "new-2"]);
+    expect(batches[0]).toHaveLength(2);
+    expect(server.calls[0]).toMatchObject({
+      name: "smartsheet.add_records",
+      args: { file_id: "file-1", sheet_id: "t-trades" },
+    });
+  });
+
+  it("updates records by record id, including soft delete", async () => {
+    const server = new FakeMcpServer();
+    server.on("smartsheet.update_records", () => ({ error: "" }));
+    const client = makeClient(server);
+    await client.updateRecords("file-1", "t-trades", [
+      {
+        recordId: "rec-1",
+        fieldValues: [{ field: "deleted", bool_value: true }],
+      },
+    ]);
+    expect(server.calls[0]).toMatchObject({
+      name: "smartsheet.update_records",
+      args: {
+        file_id: "file-1",
+        sheet_id: "t-trades",
+        records: [
+          {
+            record_id: "rec-1",
+            field_values: [{ field: "deleted", bool_value: true }],
+          },
+        ],
+      },
+    });
+  });
+
+  it("upserts meta rows by key: updates existing and adds missing", async () => {
+    const server = new FakeMcpServer();
+    server.on("smartsheet.list_fields", () => ({
+      fields: [
+        { field_id: "f-key", field_title: "key", field_type: "text" },
+        { field_id: "f-value", field_title: "value", field_type: "text" },
+      ],
+      error: "",
+    }));
+    server.on("smartsheet.list_records", () => ({
+      records: [
+        {
+          record_id: "meta-1",
+          field_values: [
+            { field: "f-key", text_value: { items: [{ text: "schema_version", type: "text" }] } },
+            { field: "f-value", text_value: { items: [{ text: "0", type: "text" }] } },
+          ],
+        },
+      ],
+      has_more: false,
+      error: "",
+    }));
+    let nextMeta = 1;
+    server.on("smartsheet.update_records", () => ({ error: "" }));
+    server.on("smartsheet.add_records", (args) => {
+      const records = args.records as unknown[];
+      return { records: records.map(() => ({ record_id: `meta-new-${nextMeta++}` })), error: "" };
+    });
+    const client = makeClient(server);
+    await client.upsertMetaRows("file-1", "t-meta", {
+      schema_version: "1",
+      last_sync_at: "1760000000000",
+    });
+    const updateCall = server.calls.find((call) => call.name === "smartsheet.update_records");
+    expect(updateCall?.args.records).toEqual([
+      {
+        record_id: "meta-1",
+        field_values: [
+          {
+            field: "key",
+            text_value: { items: [{ text: "schema_version", type: "text" }] },
+          },
+          {
+            field: "value",
+            text_value: { items: [{ text: "1", type: "text" }] },
+          },
+        ],
+      },
+    ]);
+    const addCall = server.calls.find((call) => call.name === "smartsheet.add_records");
+    expect(addCall?.args.records).toEqual([
+      {
+        field_values: [
+          {
+            field: "key",
+            text_value: { items: [{ text: "last_sync_at", type: "text" }] },
+          },
+          {
+            field: "value",
+            text_value: { items: [{ text: "1760000000000", type: "text" }] },
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("keeps paging when a full page omits has_more, and fails loudly past the page cap", async () => {
+    const server = new FakeMcpServer();
+    server.on("smartsheet.list_fields", () => ({
+      fields: [{ field_id: "f1", field_title: "trade_id", field_type: "text" }],
+      error: "",
+    }));
+    const fullPage = Array.from({ length: 100 }, (_, index) => ({
+      record_id: `rec-${index}`,
+      field_values: [
+        { field: "f1", text_value: { items: [{ text: `t${index}`, type: "text" }] } },
+      ],
+    }));
+    server.on("smartsheet.list_records", (args) => ({
+      records: Number(args.offset ?? 0) === 0 ? fullPage : [],
+      error: "",
+    }));
+    const client = makeClient(server);
+    const result = await client.listAllRecords("file-1", "t-trades");
+    expect(result.records).toHaveLength(100);
+    const calls = server.calls.filter((call) => call.name === "smartsheet.list_records");
+    expect(calls).toHaveLength(2);
+    expect(calls[1].args).toMatchObject({ offset: 100, limit: 100 });
+  });
+
+  it("rejects remote records without a record_id", async () => {
+    const server = new FakeMcpServer();
+    server.on("smartsheet.list_fields", () => ({ fields: [], error: "" }));
+    server.on("smartsheet.list_records", () => ({
+      records: [{ record_id: "", field_values: [] }],
+      has_more: false,
+      error: "",
+    }));
+    const client = makeClient(server);
+    await expect(client.listAllRecords("file-1", "t-trades")).rejects.toMatchObject({
+      kind: "invalid-response",
+    });
+  });
+});
+
 describe("TencentDocsClient probe", () => {
   function setupProbeServer(options: {
     readBackOverride?: Record<string, unknown>;
