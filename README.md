@@ -43,6 +43,7 @@ npm run build:instruments
 - 价格精度按标的：股票 2 位、ETF 3 位、指数 2 位。
 - 期初持仓是带生效时间的快照锚点；当前持仓 = 快照 + 生效时间之后的交易。
 - 腾讯文档镜像：金额用原生人民币列；费率以 ppm 数字列为权威、文本百分比列仅展示；本地是唯一事实源，单向同步。
+- 腾讯文档 MCP 接入与字段验证记录：`docs/tencent-mcp-verification.md`。
 - v1 不做 PWA manifest / Service Worker。
 
 ## 部署

@@ -5,10 +5,15 @@ import type {
   Instrument,
   OpeningPosition,
   PollingSettings,
+  TencentSettings,
   Trade,
   WatchlistItem,
 } from "../domain/types";
-import { DEFAULT_GIST_SETTINGS, DEFAULT_POLLING } from "../domain/types";
+import {
+  DEFAULT_GIST_SETTINGS,
+  DEFAULT_POLLING,
+  DEFAULT_TENCENT_SETTINGS,
+} from "../domain/types";
 import { buildBackupJson } from "../domain/backup";
 import { deriveAllPositions, isBackfilled, latestOpeningByInstrument, type PositionState } from "../domain/positions";
 import { mergeQuoteSnapshots, type QuoteSnapshot, type QuoteSource } from "../domain/quotes";
@@ -22,18 +27,32 @@ import {
   redactToken,
 } from "../gist/client";
 import { normalizeGistSettings } from "../domain/gist";
+import { normalizeTencentSettings } from "../domain/tencent";
+import {
+  createDefaultTencentClient,
+  TencentDocsClient,
+  type TencentConnectionInfo,
+  type TencentEnsureTablesResult,
+  type TencentProbeResult,
+  type TencentTableRole,
+} from "../tencent/client";
+import type { TableValidationResult } from "../tencent/schema";
+import { TENCENT_TABLES } from "../tencent/schema";
+import { tencentError } from "../tencent/errors";
 import {
   deleteTradeRecord,
   loadAppData,
   loadGistSettings,
   loadInstruments,
   loadMetaValue,
+  loadTencentSettings,
   replaceAllData,
   saveFeePresets,
   saveGistSettings as persistGistSettings,
   saveMetaValue,
   saveOpening,
   savePolling,
+  saveTencentSettings as persistTencentSettings,
   saveTrade,
 } from "../storage/repos";
 import { openDb } from "../storage/db";
@@ -41,7 +60,7 @@ import { deleteOpeningRecord, deleteWatchlist, saveWatchlist } from "../storage/
 
 type Listener = (scope: EmitScope) => void;
 
-export type EmitScope = "data" | "quotes" | "gist" | "backup";
+export type EmitScope = "data" | "quotes" | "gist" | "tencent" | "backup";
 
 export function newId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -70,11 +89,14 @@ export class AppStore {
   lastGistBackupAt: number | null = null;
   lastGistError = "";
   gistBusy = false;
+  tencentSettings: TencentSettings = { ...DEFAULT_TENCENT_SETTINGS };
   private lastManualRefreshAt: number | null = null;
   private quoteInFlight: Promise<boolean> | null = null;
   private quoteService: QuoteService | null = null;
   private gistClient: GistClient | null = null;
   private gistScheduler: GistBackupScheduler | null = null;
+  private tencentClient: TencentDocsClient | null = null;
+  private tencentClientToken = "";
   private instrumentMap = new Map<string, Instrument>();
   private listeners = new Set<Listener>();
 
@@ -97,6 +119,7 @@ export class AppStore {
       runBackup: () => this.pushGistBackup(),
     });
     this.gistScheduler.start();
+    this.tencentSettings = await loadTencentSettings(this.db);
     this.subscribe((scope) => {
       if (scope === "data") this.gistScheduler?.onDataChange();
     });
@@ -461,6 +484,100 @@ export class AppStore {
     }
   }
 
+  async saveTencentSettings(settings: TencentSettings): Promise<void> {
+    const normalized = normalizeTencentSettings(settings);
+    if (normalized.enabled && !normalized.token) {
+      throw new Error("启用腾讯文档镜像需要填写 MCP token");
+    }
+    this.tencentSettings = normalized;
+    await persistTencentSettings(this.db, normalized);
+    this.emit("tencent");
+  }
+
+  private getTencentClient(): TencentDocsClient {
+    const token = this.tencentSettings.token?.trim() ?? "";
+    if (!this.tencentClient || this.tencentClientToken !== token) {
+      this.tencentClient = createDefaultTencentClient(token);
+      this.tencentClientToken = token;
+    }
+    return this.tencentClient;
+  }
+
+  private requireTencentField(value: string | undefined, label: string): string {
+    const trimmed = value?.trim() ?? "";
+    if (!trimmed) throw tencentError("config", `请先填写${label}`);
+    return trimmed;
+  }
+
+  async testTencentConnection(): Promise<TencentConnectionInfo> {
+    this.requireTencentField(this.tencentSettings.token, "腾讯文档 MCP token");
+    return this.getTencentClient().testConnection();
+  }
+
+  async discoverTencentTables(): Promise<TencentEnsureTablesResult> {
+    const fileId = this.requireTencentField(
+      this.tencentSettings.fileId,
+      "腾讯文档文件 ID（fileId）",
+    );
+    const result = await this.getTencentClient().ensureTables(fileId);
+    const next: TencentSettings = {
+      ...this.tencentSettings,
+      fileId,
+      tradesSheetId: result.tables.trades.sheetId,
+      openingsSheetId: result.tables.openings.sheetId,
+      metaSheetId: result.tables.meta.sheetId,
+    };
+    this.tencentSettings = normalizeTencentSettings(next);
+    await persistTencentSettings(this.db, this.tencentSettings);
+    this.emit("tencent");
+    return result;
+  }
+
+  async validateTencentFields(): Promise<
+    Record<TencentTableRole, TableValidationResult>
+  > {
+    const fileId = this.requireTencentField(
+      this.tencentSettings.fileId,
+      "腾讯文档文件 ID（fileId）",
+    );
+    const client = this.getTencentClient();
+    const sheets: Record<TencentTableRole, string> = {
+      trades: this.requireTencentField(
+        this.tencentSettings.tradesSheetId,
+        "stock_trades 表 ID",
+      ),
+      openings: this.requireTencentField(
+        this.tencentSettings.openingsSheetId,
+        "stock_openings 表 ID",
+      ),
+      meta: this.requireTencentField(
+        this.tencentSettings.metaSheetId,
+        "stock_meta 表 ID",
+      ),
+    };
+    const result = {} as Record<TencentTableRole, TableValidationResult>;
+    for (const role of ["trades", "openings", "meta"] as const) {
+      result[role] = await client.validateFields(
+        fileId,
+        sheets[role],
+        TENCENT_TABLES[role],
+      );
+    }
+    return result;
+  }
+
+  async runTencentProbe(): Promise<TencentProbeResult> {
+    const fileId = this.requireTencentField(
+      this.tencentSettings.fileId,
+      "腾讯文档文件 ID（fileId）",
+    );
+    const tradesSheetId = this.requireTencentField(
+      this.tencentSettings.tradesSheetId,
+      "stock_trades 表 ID",
+    );
+    return this.getTencentClient().probe(fileId, tradesSheetId);
+  }
+
   async restoreBackup(data: AppData): Promise<void> {
     await replaceAllData(this.db, data);
     this.data = await loadAppData(this.db);
@@ -469,6 +586,10 @@ export class AppStore {
     this.lastGistBackupAt = null;
     this.lastGistError = "";
     this.gistScheduler?.onSettingsChange();
+    this.tencentSettings = { ...DEFAULT_TENCENT_SETTINGS };
+    this.tencentClient = null;
+    this.tencentClientToken = "";
+    this.emit("tencent");
     this.emit("data");
   }
 

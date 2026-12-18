@@ -22,6 +22,10 @@ import {
 import { buildBackupJson } from "../../domain/backup";
 import { readFileAsText, shareBackup } from "../ui/backup-transfer";
 import { backupFilename, createImportFlow } from "../ui/backup-import";
+import type { TencentSettings } from "../../domain/types";
+import type { TencentTableRole } from "../../tencent/client";
+import { TENCENT_TABLES, type TableValidationResult } from "../../tencent/schema";
+import { redactSecret } from "../../tencent/errors";
 
 function sectionCard(title: string, ...children: Array<Node | string | null>): HTMLElement {
   return el(
@@ -41,6 +45,7 @@ export function renderSettings(store: AppStore): HTMLElement {
   page.append(renderPolling(store));
   page.append(renderBackup(store));
   page.append(renderGist(store));
+  page.append(renderTencent(store));
   page.append(renderStorage(store));
   page.append(renderAbout(store));
   return page;
@@ -655,6 +660,421 @@ function renderGist(store: AppStore): HTMLElement {
       restoreFeedback,
       importFlow.errorEl,
       importFlow.previewEl,
+    ),
+  );
+  return card;
+}
+
+const TENCENT_ROLE_LABELS: Record<TencentTableRole, string> = {
+  trades: "stock_trades",
+  openings: "stock_openings",
+  meta: "stock_meta",
+};
+
+function renderTencent(store: AppStore): HTMLElement {
+  const card = el("div", { class: "card" });
+  const initial = store.tencentSettings;
+
+  const enabledInput = el("input", {
+    type: "checkbox",
+    checked: initial.enabled,
+  }) as HTMLInputElement;
+  const tokenInput = el("input", {
+    class: "input",
+    type: "password",
+    autocomplete: "off",
+    spellcheck: "false",
+    placeholder: "腾讯文档 MCP token",
+    value: initial.token ?? "",
+  }) as HTMLInputElement;
+  const fileIdInput = el("input", {
+    class: "input",
+    type: "text",
+    autocomplete: "off",
+    spellcheck: "false",
+    placeholder: "智能表格文档 ID（fileId）",
+    value: initial.fileId ?? "",
+  }) as HTMLInputElement;
+  const sheetInputs: Record<TencentTableRole, HTMLInputElement> = {
+    trades: el("input", {
+      class: "input",
+      type: "text",
+      autocomplete: "off",
+      spellcheck: "false",
+      placeholder: "stock_trades 表 ID",
+      value: initial.tradesSheetId ?? "",
+    }) as HTMLInputElement,
+    openings: el("input", {
+      class: "input",
+      type: "text",
+      autocomplete: "off",
+      spellcheck: "false",
+      placeholder: "stock_openings 表 ID",
+      value: initial.openingsSheetId ?? "",
+    }) as HTMLInputElement,
+    meta: el("input", {
+      class: "input",
+      type: "text",
+      autocomplete: "off",
+      spellcheck: "false",
+      placeholder: "stock_meta 表 ID",
+      value: initial.metaSheetId ?? "",
+    }) as HTMLInputElement,
+  };
+
+  const feedback = el("div", { class: "field-hint" });
+  const errorBox = el("div", { class: "form-error hidden" });
+  const resultBox = el("div", { class: "tencent-result" });
+
+  function showError(message: string): void {
+    errorBox.textContent = message;
+    errorBox.classList.remove("hidden");
+  }
+
+  function clearError(): void {
+    errorBox.textContent = "";
+    errorBox.classList.add("hidden");
+  }
+
+  function describeError(error: unknown): string {
+    const raw = error instanceof Error ? error.message : String(error);
+    const token = tokenInput.value.trim() || store.tencentSettings.token || "";
+    const clean = redactSecret(raw, token).trim();
+    return clean || "操作失败";
+  }
+
+  function readForm(): TencentSettings {
+    return {
+      enabled: enabledInput.checked,
+      token: tokenInput.value,
+      fileId: fileIdInput.value,
+      tradesSheetId: sheetInputs.trades.value,
+      openingsSheetId: sheetInputs.openings.value,
+      metaSheetId: sheetInputs.meta.value,
+    };
+  }
+
+  function syncInputs(): void {
+    const settings = store.tencentSettings;
+    enabledInput.checked = settings.enabled;
+    tokenInput.value = settings.token ?? "";
+    fileIdInput.value = settings.fileId ?? "";
+    sheetInputs.trades.value = settings.tradesSheetId ?? "";
+    sheetInputs.openings.value = settings.openingsSheetId ?? "";
+    sheetInputs.meta.value = settings.metaSheetId ?? "";
+  }
+
+  async function saveConfig(): Promise<boolean> {
+    clearError();
+    try {
+      await store.saveTencentSettings(readForm());
+      syncInputs();
+      feedback.textContent = "腾讯文档设置已保存（token 仅存本机）";
+      return true;
+    } catch (error) {
+      showError(describeError(error));
+      return false;
+    }
+  }
+
+  const actionButtons: HTMLButtonElement[] = [];
+  function setBusy(busy: boolean): void {
+    for (const item of actionButtons) item.disabled = busy;
+  }
+
+  async function runAction(action: () => Promise<void>): Promise<void> {
+    clearError();
+    feedback.textContent = "";
+    const saved = await saveConfig();
+    if (!saved) return;
+    setBusy(true);
+    try {
+      await action();
+    } catch (error) {
+      showError(describeError(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function renderValidation(results: Record<TencentTableRole, TableValidationResult>): void {
+    const list = el("div", { class: "list" });
+    for (const role of ["trades", "openings", "meta"] as const) {
+      const result = results[role];
+      list.append(
+        el(
+          "div",
+          { class: "list-row" },
+          el(
+            "div",
+            { class: "row-main" },
+            el(
+              "div",
+              { class: "row-title" },
+              el("span", {}, TENCENT_ROLE_LABELS[role]),
+              badge(result.ok ? "字段通过" : "需检查", "badge"),
+            ),
+            result.issues.length > 0
+              ? el(
+                  "div",
+                  { class: "row-sub" },
+                  result.issues.join("；"),
+                )
+              : null,
+          ),
+        ),
+      );
+    }
+    resultBox.append(list);
+  }
+
+  async function testConnection(): Promise<void> {
+    await runAction(async () => {
+      feedback.textContent = "正在连接腾讯文档 MCP…";
+      const info = await store.testTencentConnection();
+      clear(resultBox);
+      resultBox.append(
+        el(
+          "div",
+          { class: "field-label" },
+          `连接成功：代际 ${info.era}${info.version ? `（${info.version}）` : ""}`,
+        ),
+        el(
+          "div",
+          { class: "field-hint" },
+          `发现 ${info.tools.length} 个智能表格工具：`,
+        ),
+      );
+      const list = el("div", { class: "list" });
+      for (const tool of info.tools) {
+        list.append(
+          el(
+            "div",
+            { class: "list-row" },
+            el("div", { class: "row-main" }, el("div", { class: "row-title" }, tool)),
+          ),
+        );
+      }
+      resultBox.append(list);
+      feedback.textContent = "测试连接成功";
+    });
+  }
+
+  async function discoverTables(): Promise<void> {
+    if (
+      !window.confirm(
+        "将在文档中查找 stock_trades / stock_openings / stock_meta；缺失的表会直接创建（列需在腾讯文档 UI 手工创建后用「校验字段」检查）。继续？",
+      )
+    ) {
+      return;
+    }
+    await runAction(async () => {
+      feedback.textContent = "正在发现 / 创建三张表…";
+      const result = await store.discoverTencentTables();
+      syncInputs();
+      clear(resultBox);
+      resultBox.append(
+        el(
+          "div",
+          { class: "field-label" },
+          result.created.length > 0
+            ? `已创建表：${result.created.join("、")}`
+            : "三张表均已存在",
+        ),
+      );
+      const tableList = el("div", { class: "list" });
+      for (const role of ["trades", "openings", "meta"] as const) {
+        const table = result.tables[role];
+        tableList.append(
+          el(
+            "div",
+            { class: "list-row" },
+            el(
+              "div",
+              { class: "row-main" },
+              el(
+                "div",
+                { class: "row-title" },
+                el("span", {}, table.title),
+                result.created.includes(table.title) ? badge("新建", "badge") : null,
+              ),
+              el("div", { class: "row-sub" }, `sheet_id：${table.sheetId}`),
+            ),
+          ),
+        );
+      }
+      resultBox.append(tableList);
+      renderValidation(result.fields);
+      const fieldIssues = Object.entries(result.fields).some(
+        ([, validation]) => !validation.ok,
+      );
+      if (fieldIssues) {
+        resultBox.append(
+          el(
+            "div",
+            { class: "field-hint" },
+            "请按上方「查看目标表结构」在腾讯文档 UI 手工建列：金额列为人民币（price 3 位小数、其余金额 2 位）；费率为 ppm 数字列 + 百分比文本展示列（不使用百分比类型）；日期用日期时间；deleted 用复选框。建好后点「校验字段」。",
+          ),
+        );
+      }
+      feedback.textContent = fieldIssues
+        ? "表已就绪，但列结构需补全后校验"
+        : "三张表已就绪，字段校验通过";
+    });
+  }
+
+  async function validateFields(): Promise<void> {
+    await runAction(async () => {
+      feedback.textContent = "正在校验字段…";
+      const results = await store.validateTencentFields();
+      clear(resultBox);
+      resultBox.append(el("div", { class: "field-label" }, "字段校验结果"));
+      renderValidation(results);
+      const ok = Object.values(results).every((item) => item.ok);
+      feedback.textContent = ok ? "字段校验通过" : "字段校验存在问题，请查看详情";
+    });
+  }
+
+  async function runProbe(): Promise<void> {
+    await runAction(async () => {
+      feedback.textContent = "正在写入探针并读回…";
+      const result = await store.runTencentProbe();
+      clear(resultBox);
+      const format = (value: number | null, decimals: number): string =>
+        value === null ? "缺失" : value.toFixed(decimals);
+      const cleanupText =
+        result.cleanup === "soft-deleted"
+          ? "探针行已标记删除（deleted = true）"
+          : `探针行保留${result.cleanupNote ? `（${result.cleanupNote}）` : ""}`;
+      resultBox.append(
+        el("div", { class: "field-label" }, "探针验证结果"),
+        el(
+          "div",
+          { class: "kv-grid" },
+          el(
+            "div",
+            { class: "kv" },
+            el("div", { class: "kv-label" }, "price（3 位小数）"),
+            el(
+              "div",
+              { class: "kv-value" },
+              `写入 ${result.written.price.toFixed(3)} · 读回 ${format(result.readBack.price, 3)}`,
+            ),
+          ),
+          el(
+            "div",
+            { class: "kv" },
+            el("div", { class: "kv-label" }, "min_commission（2 位小数）"),
+            el(
+              "div",
+              { class: "kv-value" },
+              `写入 ${result.written.min_commission.toFixed(2)} · 读回 ${format(result.readBack.min_commission, 2)}`,
+            ),
+          ),
+          el(
+            "div",
+            { class: "kv" },
+            el("div", { class: "kv-label" }, "commission_ppm（整数）"),
+            el(
+              "div",
+              { class: "kv-value" },
+              `写入 ${result.written.commission_ppm} · 读回 ${format(result.readBack.commission_ppm, 0)}`,
+            ),
+          ),
+        ),
+        el("div", { class: "field-hint" }, cleanupText),
+      );
+      feedback.textContent = "探针验证通过：写入与读回一致";
+    });
+  }
+
+  const saveButton = el(
+    "button",
+    { class: "btn", type: "button", onclick: () => void saveConfig() },
+    "保存设置",
+  );
+  const testButton = el(
+    "button",
+    { class: "btn", type: "button", onclick: () => void testConnection() },
+    "测试连接",
+  );
+  const discoverButton = el(
+    "button",
+    { class: "btn btn-primary", type: "button", onclick: () => void discoverTables() },
+    "发现 / 创建三张表",
+  );
+  const validateButton = el(
+    "button",
+    { class: "btn", type: "button", onclick: () => void validateFields() },
+    "校验字段",
+  );
+  const probeButton = el(
+    "button",
+    { class: "btn", type: "button", onclick: () => void runProbe() },
+    "探针验证",
+  );
+  actionButtons.push(saveButton, testButton, discoverButton, validateButton, probeButton);
+
+  const tableSpecSummary = [
+    TENCENT_TABLES.trades,
+    TENCENT_TABLES.openings,
+    TENCENT_TABLES.meta,
+  ]
+    .map(
+      (table) =>
+        `${table.name}：${table.fields
+          .filter((field) => !field.computed)
+          .map((field) => {
+            if (field.type === "currency") return `${field.title}（人民币 ${field.decimals} 位）`;
+            return `${field.title}（${field.type === "dateTime" ? "日期" : field.type === "checkbox" ? "复选框" : field.type === "number" ? "数字" : "文本"}）`;
+          })
+          .join("、")}`,
+    )
+    .join("\n");
+
+  card.append(
+    el("h2", { class: "section-title" }, "腾讯文档智能表格镜像（HTTP MCP）"),
+    el(
+      "div",
+      { class: "field-hint" },
+      "配置腾讯文档 MCP token 与智能表格文档 ID，把本地数据单向镜像到智能表格。token 只存本机，不进入导出文件、日志、错误提示或页面源码。桌面浏览器因 CORS 限制无法直连，请在 iOS 壳内使用。金额列为原生人民币；费率以 ppm 数字列为权威、文本百分比列仅展示。",
+    ),
+    labeled("启用镜像", enabledInput),
+    labeled(
+      "腾讯文档 MCP token",
+      tokenInput,
+      "来自腾讯文档 MCP 配置（需要超级会员）；只存本机。",
+    ),
+    labeled(
+      "智能表格文档 ID（fileId）",
+      fileIdInput,
+      "文档 URL 或分享链接中的文档 ID。",
+    ),
+    labeled("stock_trades 表 ID", sheetInputs.trades),
+    labeled("stock_openings 表 ID", sheetInputs.openings),
+    labeled("stock_meta 表 ID", sheetInputs.meta),
+    el(
+      "details",
+      {},
+      el("summary", {}, "查看目标表结构（字段标题与类型）"),
+      el("pre", { class: "tencent-spec" }, tableSpecSummary),
+    ),
+    el(
+      "div",
+      { class: "form-actions" },
+      saveButton,
+      testButton,
+      discoverButton,
+      validateButton,
+      probeButton,
+    ),
+    feedback,
+    errorBox,
+    resultBox,
+    el(
+      "p",
+      { class: "muted small" },
+      "单向只读：文档内手改不会被导回，下次同步会覆盖。首次使用建议依次执行：测试连接 → 发现 / 创建三张表 → 校验字段 → 探针验证（写入 price 4.067、min_commission 5.00、commission_ppm 250 并读回比对）。",
     ),
   );
   return card;

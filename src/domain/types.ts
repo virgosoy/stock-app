@@ -76,6 +76,19 @@ export const DEFAULT_GIST_SETTINGS: GistSettings = {
   enabled: false,
 };
 
+export interface TencentSettings {
+  enabled: boolean;
+  token?: string;
+  fileId?: string;
+  tradesSheetId?: string;
+  openingsSheetId?: string;
+  metaSheetId?: string;
+}
+
+export const DEFAULT_TENCENT_SETTINGS: TencentSettings = {
+  enabled: false,
+};
+
 export interface AppData {
   trades: Trade[];
   openingPositions: OpeningPosition[];

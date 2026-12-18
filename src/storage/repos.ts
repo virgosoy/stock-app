@@ -5,11 +5,16 @@ import type {
   Instrument,
   OpeningPosition,
   PollingSettings,
+  TencentSettings,
   Trade,
   WatchlistItem,
 } from "../domain/types";
 import { DEFAULT_FEE_PARAMS, DEFAULT_POLLING } from "../domain/types";
 import { GIST_SETTINGS_KEY, normalizeGistSettings } from "../domain/gist";
+import {
+  TENCENT_SETTINGS_KEY,
+  normalizeTencentSettings,
+} from "../domain/tencent";
 import {
   clearStore,
   deleteOne,
@@ -149,6 +154,23 @@ export async function saveGistSettings(
   await putOne(db, "settings", {
     key: GIST_SETTINGS_KEY,
     value: normalizeGistSettings(settings),
+  });
+}
+
+export async function loadTencentSettings(
+  db: IDBDatabase,
+): Promise<TencentSettings> {
+  const row = await getOne<SettingsRow>(db, "settings", TENCENT_SETTINGS_KEY);
+  return normalizeTencentSettings(row?.value);
+}
+
+export async function saveTencentSettings(
+  db: IDBDatabase,
+  settings: TencentSettings,
+): Promise<void> {
+  await putOne(db, "settings", {
+    key: TENCENT_SETTINGS_KEY,
+    value: normalizeTencentSettings(settings),
   });
 }
 
